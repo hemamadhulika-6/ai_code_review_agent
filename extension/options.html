@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Options — Multi-Agent Code Review</title>
+    <link rel="stylesheet" href="options.css" />
+  </head>
+  <body>
+    <header class="banner">Human Review Required — Auto-Merge Disabled</header>
+
+    <main class="page">
+      <h1>Multi-Agent Code Review — Options</h1>
+      <p class="subtitle">
+        Configure your local or deployed advisory backend. API keys are saved only in local browser
+        storage and are never logged or embedded in URLs.
+      </p>
+
+      <form id="options-form" class="card">
+        <div class="field">
+          <label for="backend-url">Backend API URL</label>
+          <input
+            id="backend-url"
+            type="url"
+            required
+            placeholder="http://127.0.0.1:8000 or https://your-service.onrender.com"
+          />
+          <small>For a deployed Render backend, Chrome may ask permission to access that HTTPS origin.</small>
+        </div>
+
+        <div class="field">
+          <label for="frontend-url">Dashboard Frontend URL (optional)</label>
+          <input id="frontend-url" type="url" placeholder="http://127.0.0.1:5173" />
+          <small>Used for "Open Full Review in Dashboard" links.</small>
+        </div>
+
+        <div class="field">
+          <label for="api-key">Optional REVIEW_API_KEY (X-API-Key header)</label>
+          <input id="api-key" type="password" placeholder="Required if backend sets REVIEW_API_KEY" />
+          <small>Leave blank for local fake mode without auth.</small>
+        </div>
+
+        <div class="actions">
+          <button type="submit" id="save-btn">Save Settings</button>
+          <button type="button" id="test-btn" class="secondary">Test Connection</button>
+          <button type="button" id="clear-key-btn" class="ghost">Clear API Key</button>
+        </div>
+      </form>
+
+      <div id="status" class="status hidden" role="status"></div>
+    </main>
+
+    <script type="module" src="options.js"></script>
+  </body>
+</html>

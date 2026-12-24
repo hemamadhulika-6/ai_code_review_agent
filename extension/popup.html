@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Advisory PR Review</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="banner">Human Review Required — Auto-Merge Disabled</header>
+
+    <main class="container">
+      <div class="top-row">
+        <div>
+          <h1>Multi-Agent Code Review</h1>
+          <p class="subtitle">Advisory only. Never approves or merges PRs.</p>
+        </div>
+        <button id="options-btn" type="button" class="link-btn">Options</button>
+      </div>
+
+      <div class="tabs">
+        <button id="tab-review" type="button" class="tab active">Current PR</button>
+        <button id="tab-history" type="button" class="tab">History</button>
+      </div>
+
+      <section id="view-review" class="stack">
+        <section class="card">
+          <div class="label">Active Tab PR</div>
+          <div id="pr-url" class="mono small muted">Detecting active tab...</div>
+        </section>
+
+        <button id="review-btn" type="button" disabled>Review Open Pull Request</button>
+      </section>
+
+      <div id="status" class="status hidden" role="status"></div>
+      <section id="result" class="hidden"></section>
+    </main>
+
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>
