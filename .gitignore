@@ -1,0 +1,37 @@
+# Secrets & environment
+.env
+.env.*
+!.env.example
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local databases
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Frontend & build artifacts
+node_modules/
+frontend/node_modules/
+frontend/dist/
+extension/node_modules/
+.next/
+dist/
+*.zip
+
+# Uploads & logs
+uploads/
+*.log
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

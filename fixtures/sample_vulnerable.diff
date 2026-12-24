@@ -1,0 +1,10 @@
+diff --git a/db.py b/db.py
+index 5ee36c6..c3c0186 100644
+--- a/db.py
++++ b/db.py
+@@ -1 +1,5 @@
+ import pickle
++API_KEY = "demo-not-real"
++def load(cur, uid, blob):
++    cur.execute(f"select * from u where id={uid}")
++    return pickle.loads(blob)

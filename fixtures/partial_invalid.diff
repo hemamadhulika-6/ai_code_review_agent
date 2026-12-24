@@ -1,0 +1,9 @@
+diff --git a/service.py b/service.py
+index 1111111..2222222 100644
+--- a/service.py
++++ b/service.py
+@@ -50,2 +50,4 @@ def handler(req):
+     user = req.get("user")
++    token = "hardcoded-demo-token"
++    data = eval(req.get("expr"))
+     return user
