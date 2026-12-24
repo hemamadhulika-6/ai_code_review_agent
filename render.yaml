@@ -1,0 +1,37 @@
+# Render Blueprint for Multi-Agent Code Review (Advisory Only)
+# Human Review Required — Auto-Merge Disabled.
+#
+# COST NOTICE BEFORE DEPLOYING:
+# - Starter web service (0.5 CPU / 512 MB RAM): ~$7/month (required to mount a persistent disk)
+# - Persistent Disk (1 GB at $0.25/GB/month): ~$0.25/month
+# - Total estimated cost for persistent SQLite storage: ~$7.25/month
+#   (Free tier is $0/month, but cannot mount a persistent disk, so SQLite data resets on restart/redeploy.)
+# Verify current pricing at https://render.com/pricing before applying this Blueprint.
+
+services:
+  - type: web
+    name: multi-agent-code-review-api
+    runtime: docker
+    dockerfilePath: ./Dockerfile.backend
+    plan: starter
+    region: oregon
+    healthCheckPath: /health
+    disk:
+      name: review-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: DB_PATH
+        value: /data/reviews.db
+      - key: LLM_PROVIDER
+        value: fake
+      - key: LLM_MODEL
+        sync: false
+      - key: LLM_API_KEY
+        sync: false
+      - key: REVIEW_API_KEY
+        generateValue: true
+      - key: GITHUB_TOKEN
+        sync: false
+      - key: CORS_ORIGINS
+        value: https://your-frontend.example.com
