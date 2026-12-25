@@ -7,8 +7,16 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from app import agents
-from app.core import BANNER, Finding, Review, compute_risk, parse_diff, render_markdown
+from app import agents, db
+from app.core import (
+    BANNER,
+    Finding,
+    Review,
+    chunk_diff_blocks,
+    compute_risk,
+    parse_diff,
+    render_markdown,
+)
 from app.github import (
     GitHubFetchError,
     GitHubUrlError,
@@ -433,3 +441,111 @@ def test_markdown_escapes_html_and_fences():
     assert "<b>" not in md
     assert "```broken```" not in md
     assert BANNER in md
+
+
+def test_chunk_diff_blocks_never_cuts_lines_and_reports_unreviewed():
+    blocks = {
+        "a.py": "a.py:1 | +line_one_complete\na.py:2 | +line_two_complete",
+        "b.py": "b.py:1 | +file_b_line_one\nb.py:2 | +file_b_line_two",
+        "c.py": "c.py:1 | +file_c_line_one\nc.py:2 | +file_c_line_two",
+    }
+    chunks, unreviewed = chunk_diff_blocks(blocks, limit=60, max_chunks=2)
+    assert len(chunks) == 2
+    assert unreviewed == ["c.py"]
+    # Verify no line was ever cut in half.
+    all_lines = {line for b in blocks.values() for line in b.splitlines()}
+    for chunk_text, _files, _partial in chunks:
+        for line in chunk_text.splitlines():
+            assert line in all_lines
+
+    # Single oversized file splits strictly on complete lines.
+    big_file = {"big.py": "\n".join(f"big.py:{i} | +x = {i}" for i in range(1, 20))}
+    big_chunks, big_unreviewed = chunk_diff_blocks(big_file, limit=50, max_chunks=10)
+    assert len(big_chunks) > 1
+    assert big_unreviewed == []
+    assert all(is_partial for _, _, is_partial in big_chunks)
+    for chunk_text, _, _ in big_chunks:
+        for line in chunk_text.splitlines():
+            assert line.startswith("big.py:")
+
+
+def test_large_diff_lists_unreviewed_files_in_review(client, monkeypatch):
+    multi_diff = (
+        "diff --git a/a.py b/a.py\n"
+        "--- /dev/null\n+++ b/a.py\n@@ -0,0 +1,1 @@\n+x = 1\n"
+        "diff --git a/b.py b/b.py\n"
+        "--- /dev/null\n+++ b/b.py\n@@ -0,0 +1,1 @@\n+y = 2\n"
+        "diff --git a/c.py b/c.py\n"
+        "--- /dev/null\n+++ b/c.py\n@@ -0,0 +1,1 @@\n+z = 3\n"
+    )
+    monkeypatch.setenv("MAX_DIFF_CHARS", "20")
+    monkeypatch.setenv("MAX_DIFF_CHUNKS", "1")
+    r = client.post("/api/v1/review/diff", json={"diff": multi_diff})
+    assert r.status_code == 201
+    body = r.json()
+    assert body["is_partial"] is True
+    assert set(body["raw_agent_outputs"]["unreviewed_files"]) == {"b.py", "c.py"}
+    assert "b.py" in body["summary"]
+    assert "c.py" in body["summary"]
+    skipped_paths = {s["path"] for s in body["skipped_files"]}
+    assert {"b.py", "c.py"}.issubset(skipped_paths)
+
+
+def test_db_no_n_plus_one_queries(tmp_path, monkeypatch):
+    from sqlalchemy import event
+
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "nplus1.db"))
+    db.init_db()
+    eng = db._engine()
+    counts = {"n": 0}
+
+    @event.listens_for(eng, "before_cursor_execute")
+    def _count(_conn, _cursor, _stmt, _params, _ctx, _exec):
+        counts["n"] += 1
+
+    def _add(i: int) -> None:
+        db.save_review(
+            Review(
+                review_id=f"r-{i}",
+                title=f"Review {i}",
+                overall_risk_score=10,
+                summary="s",
+                findings=[
+                    Finding(
+                        id=f"f-{i}",
+                        file_path="a.py",
+                        line_start=1,
+                        severity="Low",
+                        confidence=50,
+                        title="t",
+                        explanation="e",
+                        suggested_fix="fix",
+                    )
+                ],
+                markdown_report="m",
+            )
+        )
+
+    _add(1)
+    counts["n"] = 0
+    db.list_reviews(limit=50)
+    lr1 = counts["n"]
+    counts["n"] = 0
+    db.compute_stats()
+    cs1 = counts["n"]
+
+    for i in range(2, 21):
+        _add(i)
+
+    counts["n"] = 0
+    db.list_reviews(limit=50)
+    lr20 = counts["n"]
+    counts["n"] = 0
+    db.compute_stats()
+    cs20 = counts["n"]
+
+    assert lr20 == lr1
+    assert cs20 == cs1
+    assert lr20 <= 3
+    assert cs20 <= 2
+

@@ -135,6 +135,86 @@ class ParsedDiff(BaseModel):
     line_map: dict[tuple[str, int], bool]
     skipped: list[SkippedFile]
     python_candidates: dict[str, tuple[str, bool]] = Field(default_factory=dict)
+    file_blocks: dict[str, str] = Field(default_factory=dict)
+
+
+def chunk_diff_blocks(
+    file_blocks: dict[str, str],
+    limit: int,
+    max_chunks: int = 6,
+) -> tuple[list[tuple[str, list[str], bool]], list[str]]:
+    """Pack diff file blocks into LLM-safe chunks without cutting lines mid-line.
+
+    Returns (chunks, unreviewed_files) where each chunk is
+    (rendered_text, file_paths_in_chunk, is_partial_file_slice).
+    """
+    limit = max(limit, 1)
+    max_chunks = max(max_chunks, 1)
+
+    all_chunks: list[tuple[str, list[str], bool]] = []
+    cur_parts: list[str] = []
+    cur_files: list[str] = []
+    cur_len = 0
+
+    def flush() -> None:
+        nonlocal cur_parts, cur_files, cur_len
+        if cur_parts:
+            all_chunks.append(("\n".join(cur_parts), list(cur_files), False))
+            cur_parts = []
+            cur_files = []
+            cur_len = 0
+
+    for path, block in file_blocks.items():
+        block_len = len(block)
+        if block_len <= limit:
+            sep = 1 if cur_parts else 0
+            if cur_parts and cur_len + sep + block_len > limit:
+                flush()
+                sep = 0
+            cur_parts.append(block)
+            cur_files.append(path)
+            cur_len += sep + block_len
+            continue
+
+        # Single file block exceeds limit: split only on complete line boundaries.
+        flush()
+        piece_lines: list[str] = []
+        piece_len = 0
+        for line in block.splitlines():
+            # Never split a single line in half even if it is unusually long.
+            line_len = len(line)
+            sep = 1 if piece_lines else 0
+            if piece_lines and piece_len + sep + line_len > limit:
+                all_chunks.append(("\n".join(piece_lines), [path], True))
+                piece_lines = []
+                piece_len = 0
+                sep = 0
+            piece_lines.append(line)
+            piece_len += sep + line_len
+        if piece_lines:
+            all_chunks.append(("\n".join(piece_lines), [path], True))
+
+    flush()
+
+    if len(all_chunks) <= max_chunks:
+        return all_chunks, []
+
+    kept = all_chunks[:max_chunks]
+    kept_paths: set[str] = set()
+    for _, paths, _ in kept:
+        kept_paths.update(paths)
+    unreviewed: list[str] = []
+    seen_unreviewed: set[str] = set()
+    for _, paths, _ in all_chunks[max_chunks:]:
+        for p in paths:
+            if p not in kept_paths and p not in seen_unreviewed:
+                seen_unreviewed.add(p)
+                unreviewed.append(p)
+            elif p in kept_paths and p not in seen_unreviewed:
+                # Partially reviewed oversized file whose tail chunk was dropped.
+                seen_unreviewed.add(p)
+                unreviewed.append(f"{p} (partial — tail omitted)")
+    return kept, unreviewed
 
 
 def _extract_python_candidate(patched_file) -> tuple[str, bool] | None:
@@ -170,6 +250,7 @@ def parse_diff(text: str) -> ParsedDiff:
     line_map: dict[tuple[str, int], bool] = {}
     skipped: list[SkippedFile] = []
     python_candidates: dict[str, tuple[str, bool]] = {}
+    file_blocks: dict[str, str] = {}
 
     for patched_file in patch:
         path = patched_file.path
@@ -191,21 +272,29 @@ def parse_diff(text: str) -> ParsedDiff:
                 SkippedFile(path=path, reason="partial_python_skipped_for_static_analysis")
             )
 
+        block_lines: list[str] = []
         for hunk in patched_file:
             for line in hunk:
                 value = line.value.rstrip("\r\n")
                 if line.is_removed:
-                    out.append(f"{path}:old{line.source_line_no} | -{value}")
+                    rendered_line = f"{path}:old{line.source_line_no} | -{value}"
+                    out.append(rendered_line)
+                    block_lines.append(rendered_line)
                 elif line.is_added or line.is_context:
                     line_map[(path, line.target_line_no)] = bool(line.is_added)
                     prefix = "+" if line.is_added else " "
-                    out.append(f"{path}:{line.target_line_no} | {prefix}{value}")
+                    rendered_line = f"{path}:{line.target_line_no} | {prefix}{value}"
+                    out.append(rendered_line)
+                    block_lines.append(rendered_line)
+        if block_lines:
+            file_blocks[path] = "\n".join(block_lines)
 
     return ParsedDiff(
         rendered="\n".join(out),
         line_map=line_map,
         skipped=skipped,
         python_candidates=python_candidates,
+        file_blocks=file_blocks,
     )
 
 

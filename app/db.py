@@ -18,7 +18,14 @@ from sqlalchemy import (
     func,
     select,
 )
-from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship
+from sqlalchemy.orm import (
+    DeclarativeBase,
+    Mapped,
+    Session,
+    mapped_column,
+    relationship,
+    selectinload,
+)
 
 from .core import (
     BANNER,
@@ -303,7 +310,12 @@ def list_reviews(
         stmt = stmt.where(cond)
         count_stmt = count_stmt.where(cond)
 
-    stmt = stmt.order_by(desc(ReviewRow.created_at)).offset(offset).limit(limit)
+    stmt = (
+        stmt.options(selectinload(ReviewRow.findings))
+        .order_by(desc(ReviewRow.created_at))
+        .offset(offset)
+        .limit(limit)
+    )
 
     with Session(_engine()) as session:
         total = int(session.scalar(count_stmt) or 0)
@@ -355,7 +367,9 @@ def update_finding_status_by_id(
 def compute_stats() -> dict[str, Any]:
     with Session(_engine()) as session:
         rows = session.scalars(
-            select(ReviewRow).order_by(desc(ReviewRow.created_at))
+            select(ReviewRow)
+            .options(selectinload(ReviewRow.findings))
+            .order_by(desc(ReviewRow.created_at))
         ).all()
 
         total_reviews = len(rows)
