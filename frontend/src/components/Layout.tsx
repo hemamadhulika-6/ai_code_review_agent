@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { NavLink, Outlet } from 'react-router-dom'
 import {
   AlertTriangle,
@@ -9,42 +10,39 @@ import {
   ShieldCheck,
 } from 'lucide-react'
 import { api, getApiKey, setApiKey } from '../api'
-import { BANNER, type HealthResponse } from '../types'
+import { BANNER } from '../types'
 
 const NAV_ITEMS = [
   { to: '/', label: 'Dashboard', icon: LayoutDashboard, end: true },
-  { to: '/test', label: 'Diff Tester', icon: FileDiff, end: false },
-  { to: '/github', label: 'GitHub URL', icon: GitPullRequest, end: false },
+  { to: '/test', label: 'Manual Submit', icon: FileDiff, end: false },
+  { to: '/github', label: 'GitHub Submit', icon: GitPullRequest, end: false },
 ]
 
 export function Layout() {
-  const [health, setHealth] = useState<HealthResponse | null>(null)
+  const queryClient = useQueryClient()
+  const { data: health } = useQuery({
+    queryKey: ['health'],
+    queryFn: api.health,
+  })
   const [apiKeyInput, setApiKeyInput] = useState(getApiKey())
   const [keyOpen, setKeyOpen] = useState(false)
-
-  useEffect(() => {
-    api
-      .health()
-      .then(setHealth)
-      .catch(() => setHealth(null))
-  }, [])
 
   function handleSaveKey() {
     setApiKey(apiKeyInput)
     setKeyOpen(false)
-    api
-      .health()
-      .then(setHealth)
-      .catch(() => setHealth(null))
+    void queryClient.invalidateQueries()
   }
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
-      {/* Mandatory governance banner on every page */}
-      <div className="sticky top-0 z-40 border-b border-amber-500/30 bg-amber-950/90 px-4 py-2 text-center text-xs font-semibold tracking-wide text-amber-200 backdrop-blur">
+      {/* Permanent, non-dismissible governance banner on every page */}
+      <div
+        role="banner"
+        className="sticky top-0 z-40 border-b border-amber-500/30 bg-amber-950/95 px-4 py-2 text-center text-xs font-bold tracking-wider text-amber-200 backdrop-blur"
+      >
         <span className="inline-flex items-center gap-2">
           <AlertTriangle className="h-3.5 w-3.5 text-amber-400" />
-          {BANNER} — Advisory Only
+          {BANNER}
         </span>
       </div>
 
@@ -148,6 +146,7 @@ export function Layout() {
                       setApiKeyInput('')
                       setApiKey('')
                       setKeyOpen(false)
+                      void queryClient.invalidateQueries()
                     }}
                     className="rounded border border-slate-700 px-2 py-1 text-xs text-slate-300 hover:bg-slate-800"
                   >
