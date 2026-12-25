@@ -1,6 +1,9 @@
-import { buildReviewUrl, parseGitHubPrUrl } from './urlUtils.js'
+import { buildReviewUrl, parseGitHubReviewUrl } from './urlUtils.js'
 
 const prUrlEl = document.getElementById('pr-url')
+const healthInfoEl = document.getElementById('health-info')
+const lastReviewCard = document.getElementById('last-review-card')
+const lastReviewInfoEl = document.getElementById('last-review-info')
 const reviewBtn = document.getElementById('review-btn')
 const optionsBtn = document.getElementById('options-btn')
 const tabReview = document.getElementById('tab-review')
@@ -158,17 +161,45 @@ async function detectActivePr() {
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
     activeTabId = tab?.id ?? null
-    activePrUrl = parseGitHubPrUrl(tab?.url || '')
+    activePrUrl = parseGitHubReviewUrl(tab?.url || '')
     if (activePrUrl) {
       prUrlEl.textContent = activePrUrl
       reviewBtn.disabled = false
     } else {
-      prUrlEl.textContent = 'Open a https://github.com/<owner>/<repo>/pull/<n> tab to review.'
+      prUrlEl.textContent = 'Open a https://github.com PR, commit, or compare tab to review.'
       reviewBtn.disabled = true
     }
   } catch {
     prUrlEl.textContent = 'Could not read active tab URL.'
     reviewBtn.disabled = true
+  }
+}
+
+async function loadHealthAndLast() {
+  try {
+    const [healthResp, cfgResp] = await Promise.all([
+      chrome.runtime.sendMessage({ type: 'HEALTH_CHECK' }),
+      chrome.runtime.sendMessage({ type: 'GET_CONFIG' }),
+    ])
+    if (healthResp?.ok) {
+      const d = healthResp.data
+      const tools = [
+        d.static_analyzers?.bandit ? 'bandit' : null,
+        d.static_analyzers?.ruff ? 'ruff' : null,
+      ]
+        .filter(Boolean)
+        .join(', ')
+      healthInfoEl.textContent = `Connected • ${d.llm_provider} • analyzers: ${tools || 'none'}`
+    } else {
+      healthInfoEl.textContent = `Offline: ${healthResp?.error || 'unreachable'}`
+    }
+    const last = cfgResp?.lastReview
+    if (last && last.review_id) {
+      lastReviewInfoEl.textContent = `${last.title} • Risk ${last.overall_risk_score}/100 • ${last.open_findings}/${last.total_findings} open (${last.provider})`
+      lastReviewCard.classList.remove('hidden')
+    }
+  } catch {
+    healthInfoEl.textContent = 'Could not check backend health.'
   }
 }
 
@@ -264,4 +295,5 @@ reviewBtn.addEventListener('click', () => {
   void runReview()
 })
 
+void loadHealthAndLast()
 void detectActivePr()

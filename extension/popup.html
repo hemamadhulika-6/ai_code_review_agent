@@ -7,7 +7,7 @@
     <link rel="stylesheet" href="popup.css" />
   </head>
   <body>
-    <header class="banner">Human Review Required — Auto-Merge Disabled</header>
+    <header class="banner">HUMAN REVIEW REQUIRED — AUTO-MERGE DISABLED</header>
 
     <main class="container">
       <div class="top-row">
@@ -25,11 +25,21 @@
 
       <section id="view-review" class="stack">
         <section class="card">
-          <div class="label">Active Tab PR</div>
+          <div class="label">Backend Health</div>
+          <div id="health-info" class="mono small muted">Checking backend...</div>
+        </section>
+
+        <section id="last-review-card" class="card hidden">
+          <div class="label">Last Review Summary</div>
+          <div id="last-review-info" class="small muted"></div>
+        </section>
+
+        <section class="card">
+          <div class="label">Active GitHub Page</div>
           <div id="pr-url" class="mono small muted">Detecting active tab...</div>
         </section>
 
-        <button id="review-btn" type="button" disabled>Review Open Pull Request</button>
+        <button id="review-btn" type="button" disabled>AI Review Active Page</button>
       </section>
 
       <div id="status" class="status hidden" role="status"></div>

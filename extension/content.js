@@ -5,10 +5,13 @@
  */
 
 (() => {
-  const BANNER = 'Human Review Required — Auto-Merge Disabled'
+  const BANNER = 'HUMAN REVIEW REQUIRED — AUTO-MERGE DISABLED'
   const BTN_ID = 'macr-ai-review-btn'
   const HOST_ID = 'macr-panel-host'
   const PR_RE = /^\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/(\d+)(?:\/.*)?$/
+  const COMMIT_RE = /^\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/commit\/([0-9a-fA-F]{7,40})\/?$/
+  const COMPARE_RE = /^\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/compare\/([A-Za-z0-9_.\-/]+?)\.\.\.([A-Za-z0-9_.\-/]+?)\/?$/
+  const autoReviewedUrls = new Set()
 
   let currentReview = null
   let currentTab = 'findings'
@@ -20,9 +23,16 @@
     if (window.location.protocol !== 'https:' || window.location.hostname !== 'github.com') {
       return null
     }
-    const m = window.location.pathname.match(PR_RE)
-    if (!m) return null
-    return `https://github.com/${m[1]}/${m[2]}/pull/${m[3]}`
+    const p = window.location.pathname
+    let m = p.match(PR_RE)
+    if (m) return `https://github.com/${m[1]}/${m[2]}/pull/${m[3]}`
+    m = p.match(COMMIT_RE)
+    if (m) return `https://github.com/${m[1]}/${m[2]}/commit/${m[3]}`
+    m = p.match(COMPARE_RE)
+    if (m && !m[3].includes('..') && !m[4].includes('..')) {
+      return `https://github.com/${m[1]}/${m[2]}/compare/${m[3]}...${m[4]}`
+    }
+    return null
   }
 
   function el(tag, attrs = {}, text = null) {
@@ -369,9 +379,26 @@
   }
 
   injectButton()
+  async function maybeAutoReview() {
+    const url = getCanonicalPrUrl()
+    if (!url || autoReviewedUrls.has(url)) return
+    try {
+      const cfg = await chrome.runtime.sendMessage({ type: 'GET_CONFIG' })
+      if (cfg?.ok && cfg.autoReview) {
+        autoReviewedUrls.add(url)
+        void runReview()
+      }
+    } catch {
+      // Fail quietly if extension context unavailable.
+    }
+  }
+  void maybeAutoReview()
   const observer = new MutationObserver(() => {
     injectButton()
   })
   observer.observe(document.documentElement, { childList: true, subtree: true })
-  document.addEventListener('turbo:load', injectButton)
+  document.addEventListener('turbo:load', () => {
+    injectButton()
+    void maybeAutoReview()
+  })
 })()

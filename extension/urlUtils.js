@@ -1,12 +1,19 @@
-export const BANNER = 'Human Review Required — Auto-Merge Disabled'
+export const BANNER = 'HUMAN REVIEW REQUIRED — AUTO-MERGE DISABLED'
 
 const PR_URL_RE = /^\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/(\d+)(?:\/.*)?$/
+const COMMIT_URL_RE = /^\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/commit\/([0-9a-fA-F]{7,40})\/?$/
+const COMPARE_URL_RE =
+  /^\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/compare\/([A-Za-z0-9_.\-/]+?)\.\.\.([A-Za-z0-9_.\-/]+?)\/?$/
+
+function safeOwnerRepo(owner, repo) {
+  return owner !== '.' && owner !== '..' && repo !== '.' && repo !== '..'
+}
 
 /**
- * Accepts only https://github.com/<owner>/<repo>/pull/<number> URLs.
- * Returns normalized canonical PR URL or null.
+ * Accepts only https://github.com pull request, commit, or compare URLs.
+ * Returns normalized canonical URL or null.
  */
-export function parseGitHubPrUrl(rawUrl) {
+export function parseGitHubReviewUrl(rawUrl) {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null
   let parsed
   try {
@@ -18,11 +25,32 @@ export function parseGitHubPrUrl(rawUrl) {
   if (parsed.hostname.toLowerCase() !== 'github.com') return null
   if (parsed.username || parsed.password) return null
   if (parsed.port && parsed.port !== '443') return null
-  const match = parsed.pathname.match(PR_URL_RE)
-  if (!match) return null
-  const [, owner, repo, num] = match
-  if (owner === '.' || owner === '..' || repo === '.' || repo === '..') return null
-  return `https://github.com/${owner}/${repo}/pull/${num}`
+
+  const path = parsed.pathname
+  let m = path.match(PR_URL_RE)
+  if (m && safeOwnerRepo(m[1], m[2])) {
+    return `https://github.com/${m[1]}/${m[2]}/pull/${m[3]}`
+  }
+  m = path.match(COMMIT_URL_RE)
+  if (m && safeOwnerRepo(m[1], m[2])) {
+    return `https://github.com/${m[1]}/${m[2]}/commit/${m[3]}`
+  }
+  m = path.match(COMPARE_URL_RE)
+  if (
+    m &&
+    safeOwnerRepo(m[1], m[2]) &&
+    !m[3].includes('..') &&
+    !m[4].includes('..')
+  ) {
+    return `https://github.com/${m[1]}/${m[2]}/compare/${m[3]}...${m[4]}`
+  }
+  return null
+}
+
+export function parseGitHubPrUrl(rawUrl) {
+  const url = parseGitHubReviewUrl(rawUrl)
+  if (url && /\/pull\/\d+$/.test(url)) return url
+  return null
 }
 
 /**
