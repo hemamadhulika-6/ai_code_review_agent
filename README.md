@@ -1,165 +1,94 @@
-# Multi-Agent Code Review
+# AI-Powered Multi-Agent Automated Code Review Assistant
 
-> **Human Review Required — Auto-Merge Disabled.**  
-> This application is strictly **advisory only**. It has no approve or merge endpoints, buttons, or automation.
+> **HUMAN REVIEW REQUIRED — AUTO-MERGE DISABLED.**  
+> Strictly **advisory only**. Never approves, rejects, or merges code.
 
-A full-stack code review assistant that analyzes git diffs using three parallel review agents (`security`, `performance`, `quality`) plus local Python static analysis (`bandit` and `ruff`), then consolidates and prioritizes findings into a single risk-scored review.
-
----
-
-## Features
-
-- **Static Analysis (Python):** Runs **Bandit** and **Ruff** safely (`shell=False`, temp directory, AST parse check) on parseable Python files in the diff. Partial/unparseable Python hunks are skipped cleanly without failing the review.
-- **Multi-Provider LLM Support:**
-  - `fake` (default offline mode — deterministic rules, no API key required)
-  - `openai` (OpenAI-compatible `/chat/completions`)
-  - `groq` (OpenAI-compatible `/chat/completions`)
-  - `ollama` (local OpenAI-compatible server)
-  - `gemini` (Google Gemini REST API, key sent via `x-goog-api-key` header)
-  - `anthropic` (Anthropic Messages API, key sent via `x-api-key` header)
-- **Model Discovery Script:** `scripts/list_models.py` lists models for each configured provider without printing API keys.
-- **FastAPI + SQLite API:** Diff JSON submission, `.diff`/`.patch` upload, review history list/search/filter, review detail, raw Markdown report, review deletion, finding status updates (`open` / `resolved` / `false_positive`) with automatic **risk score recalculation**, and dashboard stats.
-- **Safe GitHub URL Review:** Accepts **only** `https://github.com` pull request, commit, or compare URLs; contacts **only** `https://api.github.com/repos/...`; refuses redirects (`follow_redirects=False`); enforces a 1 MB size limit.
-- **React + Vite + Tailwind Frontend:** Dashboard, Review Page (with status toggles & live risk score updates), Diff Viewer, Diff Tester (paste or upload), and GitHub URL Page. All diff and model text is rendered strictly as plain text (no `dangerouslySetInnerHTML`).
-- **Chrome / Edge Manifest V3 Extension:** Reviews the active GitHub PR tab through the backend with plain-text DOM rendering (`textContent`).
-- **Pre-Commit Hook & GitHub Action:** Advisory local pre-commit hook (`hooks/pre-commit`) and GitHub Actions workflow (`.github/workflows/advisory-review.yml`) that posts or updates a **single** advisory PR comment.
-- **One-Command Docker Compose:** Starts both backend (`:8000`) and frontend (`:5173`) with persistent SQLite storage.
+A full-stack multi-agent code review system combining parallel `security`, `performance`, and `quality` LLM agents with local Python static analysis (`bandit` and `ruff`), SQLAlchemy 2 + SQLite persistence, a React + Vite + Tailwind dashboard, a Manifest V3 Chrome/Edge extension, a pre-commit hook, a GitHub Action, and hardened Docker Compose deployment.
 
 ---
 
-## Quick Start (Docker Compose — One Command)
+## Architecture
 
-```powershell
-Copy-Item .env.example .env   # Optional; defaults to fake mode
-docker compose up --build
-```
-
-- Frontend Dashboard: `http://localhost:5173`
-- Backend API & Swagger docs: `http://localhost:8000/docs`
-- Health check: `http://localhost:8000/health`
-
-To stop:
-
-```powershell
-docker compose down
-```
+- **Backend (`app/`):** FastAPI, Pydantic v2, **SQLAlchemy 2** (`ReviewRow`, `FindingRow`), SQLite, HTTPX, Unidiff, Bandit, Ruff.
+  - Providers: `gemini` (default live model: `gemini-3.5-flash`), `openai`, `groq`, `ollama`, `anthropic`, and `fake` (deterministic offline tests).
+  - Risk score formula: `100 * (1 - ∏(1 - w * confidence/100))` with weights `Critical=0.60`, `High=0.35`, `Medium=0.12`, `Low=0.03`. **Static-only results are capped at 30.**
+  - GitHub URL review accepts only `https://github.com` PR, commit, compare, repository, and branch/tree URLs; contacts only `https://api.github.com/repos/...`; refuses redirects (`follow_redirects=False`). Repo/branch URLs review the **latest commit only**.
+- **Frontend (`frontend/`):** React 19, Vite, Tailwind CSS v4, React Router, TanStack Query, Recharts, Lucide.
+  - Pages: Dashboard (KPIs, Recharts severity donut, repository filter, Load More pagination), Manual Submit (paste, upload `.diff`/`.patch`/`.txt`, sample diff, metadata, stage indicator, cancel), GitHub Submit (`new`/`unchanged`/`updated`, scope notice, force re-review), Review Details (risk gauge, consolidated & per-agent tabs, search/filters, diff viewer highlights, copy Markdown, Resolve/False Positive/Reopen), Not Found page.
+  - All diff and model text is rendered strictly as plain text.
+- **Browser Extension (`extension/`, MV3 `v2.1.0`):** Injects an **AI Review** button and Shadow DOM results panel on GitHub PR, commit, and compare pages; toolbar risk score badge; options page with connection test & optional auto-review (off by default); popup with backend health & last review summary.
+- **Integrations:** Pre-commit hook (`hooks/pre-commit`, `scripts/ci_review.py` with offline & API modes, `--min-severity`, `--strict`, fails open by default), GitHub Action (`.github/workflows/advisory-review.yml` posting/updating one comment, annotations, and step summary).
+- **Hardened Docker Compose (`docker-compose.yml`):** Backend `:8000` + unprivileged Nginx frontend `:8080` proxying `/api` and `/health`, persistent `review_data` volume, health checks, non-root users, `read_only: true` + `tmpfs`, `cap_drop: [ALL]`, `no-new-privileges:true`, CPU/memory limits.
 
 ---
 
-## Local Development (Windows / PowerShell)
+## Quick Start (Windows / PowerShell)
 
-### 1. Backend
+### Local (One Double-Click)
+Double-click `run.bat` (starts backend on `:8000` and frontend on `:5173`, runs independently of Antigravity).
 
+### Manual Setup
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe -m pytest -v
-.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+Copy-Item .env.example .env  # defaults to fake mode; add Gemini/OpenAI/Groq/Anthropic key for live AI
+
+# Terminal 1 (Backend)
+.\tasks.ps1 backend
+
+# Terminal 2 (Frontend)
+cd frontend; npm install; npm run dev
 ```
 
-### 2. Frontend
-
+### Hardened Docker Compose
 ```powershell
-cd frontend
-npm install
-npm run dev
+docker compose up --build
 ```
-
-Open `http://localhost:5173`. Vite proxies `/api` and `/health` to `http://127.0.0.1:8000`.
-
-### 3. PowerShell Helper
-
-```powershell
-.\tasks.ps1 test
-.\tasks.ps1 lint
-.\tasks.ps1 ext-test
-.\tasks.ps1 ci-sample
-.\tasks.ps1 build
-```
+- Frontend (Nginx): `http://localhost:8080`
+- Backend API / Docs: `http://localhost:8000/docs`
 
 ---
 
-## Configuration (`.env`)
-
-Copy `.env.example` to `.env`. API keys are **never** hardcoded, logged, or placed in URLs.
-
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `LLM_PROVIDER` | `fake` | `fake`, `openai`, `groq`, `ollama`, `gemini`, or `anthropic` |
-| `LLM_MODEL` | *(provider default)* | Model identifier |
-| `LLM_API_KEY` | *(empty)* | Shared key (or use `OPENAI_API_KEY`, `GROQ_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`) |
-| `LLM_BASE_URL` | *(empty)* | Optional base URL override |
-| `REVIEW_API_KEY` | *(empty)* | Optional `X-API-Key` protection for `/api/v1/*` |
-| `GITHUB_TOKEN` | *(empty)* | Optional token for higher `api.github.com` rate limits |
-| `DB_PATH` | `reviews.db` | SQLite database file path |
-| `MAX_DIFF_CHARS` | `60000` | Diff truncation limit sent to LLM agents |
-
-List models available to each configured provider:
-
-```powershell
-.\.venv\Scripts\python.exe scripts/list_models.py
-.\.venv\Scripts\python.exe scripts/list_models.py --provider gemini
-```
-
----
-
-## API Overview
+## API Endpoints
 
 | Method | Path | Description |
 | --- | --- | --- |
-| `GET` | `/health` | Health, active provider, analyzer availability, governance banner |
-| `POST` | `/api/v1/review/diff` | Review raw unified diff JSON `{ diff, title? }` |
-| `POST` | `/api/v1/review/upload` | Upload `.diff`/`.patch`/`.txt` file |
-| `POST` | `/api/v1/review/github` | Fetch & review `https://github.com` PR, commit, or compare URL |
-| `GET` | `/api/v1/reviews` | List reviews (`limit`, `offset`, `source`, `min_risk`, `search`) |
+| `GET` | `/` | App info, version, docs URL, mandatory banner |
+| `GET` | `/health` / `/api/v1/health` | Health, provider, analyzer availability |
+| `POST` | `/api/v1/review/diff` | Review unified diff JSON with optional `repo`, `pr_number`, `commit_sha`, `title` |
+| `POST` | `/api/v1/review/upload` | Upload `.diff`/`.patch`/`.txt` with optional metadata form fields |
+| `POST` | `/api/v1/review/github-url` (alias `/github`) | Review GitHub PR, commit, compare, repo, or branch/tree URL (`force_re_review`, returns `new`/`unchanged`/`updated`) |
+| `GET` | `/api/v1/reviews` | Paginated list (`limit`, `offset`, `repo`, `source`, `min_risk`, `search`) |
 | `GET` | `/api/v1/reviews/{id}` | Full review detail |
+| `GET` | `/api/v1/reviews/{id}/diff` | Raw unified diff (`text/plain`) |
 | `GET` | `/api/v1/reviews/{id}/markdown` | Raw advisory Markdown report |
-| `DELETE` | `/api/v1/reviews/{id}` | Delete a review from local history |
-| `PATCH` | `/api/v1/reviews/{id}/findings/{finding_id}` | Set status (`open`, `resolved`, `false_positive`) and recalculate risk score |
-| `GET` | `/api/v1/stats` | Aggregated counts by severity, status, agent, source, and risk trend |
+| `PATCH` | `/api/v1/findings/{id}/status` | Update status (`open`, `resolved`, `false_positive`) and recalculate risk score |
+| `PATCH` | `/api/v1/reviews/{review_id}/findings/{finding_id}` | Alternate nested finding status update |
+| `DELETE` | `/api/v1/reviews/{id}` | Delete review from history |
+| `GET` | `/api/v1/stats` | Aggregated stats, `critical_open`, severity counts, `repositories`, trend |
+
+Optional auth: set `REVIEW_API_KEY` in `.env` and send `X-API-Key`.
 
 ---
 
-## Browser Extension (Chrome / Edge MV3)
-
-1. Open `chrome://extensions` or `edge://extensions`.
-2. Enable **Developer mode**.
-3. Click **Load unpacked** and select the `extension/` folder.
-4. Open any `https://github.com/<owner>/<repo>/pull/<number>` page, click the extension icon, and run **Review Open Pull Request**.
-
-Run extension unit tests:
+## Running Tests
 
 ```powershell
+# Backend (Pytest + Ruff)
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m ruff check app tests scripts
+
+# Frontend (Vitest + React Testing Library + MSW)
+cd frontend; npm test; npm run build
+
+# Chrome/Edge Extension (Node test runner)
 node --test extension/tests/extension.test.mjs
+
+# Package Chrome Web Store zip
+.\.venv\Scripts\python.exe scripts/package_extension.py
+
+# Pre-commit / CI smoke test (offline or --api-url)
+.\.venv\Scripts\python.exe scripts/ci_review.py --diff-file fixtures/sample_vulnerable.diff --annotations --min-severity High
 ```
 
----
-
-## Git Pre-Commit Hook & GitHub Action
-
-Install the advisory pre-commit hook:
-
-```powershell
-.\hooks\install-hooks.ps1
-```
-
-By default the hook prints warnings without blocking commits. Set `$env:MACR_BLOCK_ON_SCORE = "70"` to exit non-zero above a chosen risk score.
-
-CLI/CI usage:
-
-```powershell
-.\.venv\Scripts\python.exe scripts/ci_review.py --diff-file fixtures/sample_vulnerable.diff --output review.md
-```
-
-The GitHub Action in `.github/workflows/advisory-review.yml` runs on `pull_request` events and creates or updates **one** comment marked `<!-- multi-agent-code-review -->`.
-
----
-
-## Security & Governance Guardrails
-
-- No `approve` or `merge` endpoints, UI controls, or automation.
-- Every review enforces `requires_human_approval: true`.
-- `Human Review Required — Auto-Merge Disabled` is shown in the UI banner, extension popup, API responses, Markdown reports, and pre-commit hook.
-- All diff text and LLM output is rendered as plain text (React text nodes / DOM `textContent`) and HTML/fence-escaped in Markdown.
-- GitHub URL review restricts input to `https://github.com`, calls only `https://api.github.com/repos/...`, and refuses redirects.
-- API keys stay in `.env` / environment only; Gemini uses `x-goog-api-key` header instead of query parameters.
+See [REQUIREMENTS.md](REQUIREMENTS.md) for the full requirement traceability matrix, [DEPLOY_RENDER.md](DEPLOY_RENDER.md) for Render deployment costs, and [CHROME_WEB_STORE.md](CHROME_WEB_STORE.md) for store submission steps.
