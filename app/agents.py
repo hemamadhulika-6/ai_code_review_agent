@@ -13,9 +13,11 @@ from .core import (
     Finding,
     Report,
     Review,
+    ReviewResultStatus,
     ReviewSource,
     compute_risk,
     consolidate_findings,
+    hash_diff,
     parse_diff,
     render_markdown,
 )
@@ -199,8 +201,8 @@ def _provider_api_key(prov: str) -> str:
         "ollama": "OLLAMA_API_KEY",
     }.get(prov, "")
     return (
-        os.getenv("LLM_API_KEY", "").strip()
-        or (os.getenv(specific_env, "").strip() if specific_env else "")
+        (os.getenv(specific_env, "").strip() if specific_env else "")
+        or os.getenv("LLM_API_KEY", "").strip()
     )
 
 
@@ -362,8 +364,13 @@ async def review_diff(
     diff: str,
     *,
     title: str = "Diff review",
+    repo: str | None = None,
+    pr_number: int | None = None,
+    commit_sha: str | None = None,
     source: ReviewSource = "diff",
     source_url: str | None = None,
+    review_scope: str = "full diff",
+    review_status: ReviewResultStatus = "new",
 ) -> Review:
     parsed = parse_diff(diff)
     prov = current_provider()
@@ -386,18 +393,25 @@ async def review_diff(
     }
     all_findings: list[Finding] = []
     failed_agents: list[str] = []
+    llm_succeeded = 0
 
-    for name, res in zip(agent_names, llm_results):
+    for name, res in zip(agent_names, llm_results, strict=True):
         if isinstance(res, BaseException):
             raw[name] = {
                 "error": str(res) if isinstance(res, LLMError) else type(res).__name__
             }
             failed_agents.append(name)
         else:
+            llm_succeeded += 1
             normalized: list[Finding] = []
             for f in res.findings:
                 nf = f.model_copy(
-                    update={"agent": name, "id": str(uuid.uuid4()), "status": "open"}
+                    update={
+                        "agent": name,
+                        "id": str(uuid.uuid4()),
+                        "status": "open",
+                        "line_end": f.line_end or f.line_start,
+                    }
                 )
                 normalized.append(nf)
             raw[name] = {"findings": [f.model_dump() for f in normalized]}
@@ -411,14 +425,24 @@ async def review_diff(
         raw["static_analysis"] = static_meta
         for f in static_findings:
             all_findings.append(
-                f.model_copy(update={"id": str(uuid.uuid4()), "status": "open"})
+                f.model_copy(
+                    update={
+                        "id": str(uuid.uuid4()),
+                        "status": "open",
+                        "line_end": f.line_end or f.line_start,
+                    }
+                )
             )
 
     kept = consolidate_findings(all_findings, parsed.line_map)
-    score = compute_risk(kept)
+    is_partial = len(failed_agents) > 0
+    static_only = llm_succeeded == 0
+    score = compute_risk(kept, static_only=static_only)
     summary = f"{len(kept)} finding(s)."
     if prov == "fake":
         summary += " (Fake demo mode — deterministic rules, not live AI.)"
+    if static_only:
+        summary += " Static-only review (risk score capped at 30)."
     if failed_agents:
         summary += f" Review is partial; unavailable: {', '.join(failed_agents)}."
     if truncated:
@@ -427,8 +451,16 @@ async def review_diff(
     return Review(
         review_id=str(uuid.uuid4()),
         title=title.strip() or "Diff review",
+        repo=repo,
+        pr_number=pr_number,
+        commit_sha=commit_sha,
         source=source,
         source_url=source_url,
+        review_scope=review_scope,
+        review_status=review_status,
+        is_partial=is_partial,
+        static_only=static_only,
+        diff_hash=hash_diff(diff),
         provider=prov,
         overall_risk_score=score,
         summary=summary,

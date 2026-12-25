@@ -1,19 +1,24 @@
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 import uuid
 from datetime import UTC, datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from unidiff import PatchSet
 
-BANNER = "Human Review Required — Auto-Merge Disabled"
+BANNER = "HUMAN REVIEW REQUIRED — AUTO-MERGE DISABLED"
 
 Severity = Literal["Critical", "High", "Medium", "Low"]
 FindingStatus = Literal["open", "resolved", "false_positive"]
 ReviewSource = Literal["diff", "upload", "github", "hook", "action", "extension"]
+ReviewResultStatus = Literal["new", "unchanged", "updated"]
+
+STATIC_AGENTS = frozenset({"bandit", "ruff"})
+STATIC_ONLY_RISK_CAP = 30
 
 WEIGHTS: dict[str, float] = {
     "Critical": 0.60,
@@ -24,15 +29,19 @@ WEIGHTS: dict[str, float] = {
 SEVERITY_ORDER: list[str] = ["Critical", "High", "Medium", "Low"]
 
 SKIP_PATTERN = re.compile(
-    r"(^|/)(node_modules|dist|build|vendor|\.venv|__pycache__)/"
-    r"|\.(md|txt|rst|lock|svg|png|jpg|jpeg|gif|ico|woff2?|pdf|zip)$"
+    r"(^|/)(node_modules|dist|build|vendor|\.venv|__pycache__|coverage|\.next)/"
+    r"|\.(md|txt|rst|lock|svg|png|jpg|jpeg|gif|ico|woff2?|pdf|zip|map)$"
     r"|\.min\."
-    r"|(^|/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|Cargo\.lock|poetry\.lock)$"
+    r"|(^|/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|Cargo\.lock|poetry\.lock|uv\.lock)$"
 )
 
 
 def utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def hash_diff(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 class Finding(BaseModel):
@@ -41,12 +50,19 @@ class Finding(BaseModel):
     rule_id: str | None = None
     file_path: str
     line_start: int = Field(ge=1)
+    line_end: int | None = Field(default=None, ge=1)
     severity: Severity
     confidence: int = Field(ge=0, le=100)
     title: str
     explanation: str
     suggested_fix: str
     status: FindingStatus = "open"
+
+    @model_validator(mode="after")
+    def _ensure_line_end(self) -> Finding:
+        if self.line_end is None or self.line_end < self.line_start:
+            self.line_end = self.line_start
+        return self
 
 
 class Report(BaseModel):
@@ -61,14 +77,22 @@ class SkippedFile(BaseModel):
 class Review(BaseModel):
     review_id: str
     title: str = "Diff review"
+    repo: str | None = None
+    pr_number: int | None = None
+    commit_sha: str | None = None
     source: ReviewSource = "diff"
     source_url: str | None = None
+    review_scope: str = "full diff"
+    review_status: ReviewResultStatus = "new"
+    is_partial: bool = False
+    static_only: bool = False
+    diff_hash: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)
     provider: str = "fake"
     overall_risk_score: int = Field(ge=0, le=100)
     summary: str
     requires_human_approval: Literal[True] = True
-    banner: Literal["Human Review Required — Auto-Merge Disabled"] = BANNER
+    banner: Literal["HUMAN REVIEW REQUIRED — AUTO-MERGE DISABLED"] = BANNER
     findings: list[Finding] = Field(default_factory=list)
     skipped_files: list[SkippedFile] = Field(default_factory=list)
     raw_agent_outputs: dict = Field(default_factory=dict)
@@ -79,14 +103,21 @@ class Review(BaseModel):
 class ReviewSummary(BaseModel):
     review_id: str
     title: str
+    repo: str | None = None
+    pr_number: int | None = None
+    commit_sha: str | None = None
     source: ReviewSource
     source_url: str | None = None
+    review_scope: str = "full diff"
+    review_status: ReviewResultStatus = "new"
+    is_partial: bool = False
+    static_only: bool = False
     created_at: str
     provider: str
     overall_risk_score: int = Field(ge=0, le=100)
     summary: str
     requires_human_approval: Literal[True] = True
-    banner: Literal["Human Review Required — Auto-Merge Disabled"] = BANNER
+    banner: Literal["HUMAN REVIEW REQUIRED — AUTO-MERGE DISABLED"] = BANNER
     total_findings: int
     open_findings: int
     critical_count: int
@@ -107,13 +138,6 @@ class ParsedDiff(BaseModel):
 
 
 def _extract_python_candidate(patched_file) -> tuple[str, bool] | None:
-    """Return (source_text, is_full_file) if a Python file diff may be parseable.
-
-    - Added files contain complete source from line 1.
-    - Single-hunk modified files starting at line 1 might be complete if the hunk
-      covers the whole file. Partial hunks starting after line 1 are skipped so
-      line numbers and AST validity are never misrepresented.
-    """
     if not patched_file.path.endswith(".py"):
         return None
     if patched_file.is_added_file:
@@ -185,14 +209,18 @@ def parse_diff(text: str) -> ParsedDiff:
     )
 
 
-def compute_risk(findings: list[Finding]) -> int:
+def compute_risk(findings: list[Finding], *, static_only: bool = False) -> int:
     open_findings = [f for f in findings if f.status == "open"]
     if not open_findings:
         return 0
     survival = math.prod(
         1.0 - WEIGHTS[f.severity] * (f.confidence / 100.0) for f in open_findings
     )
-    return max(0, min(100, round(100 * (1.0 - survival))))
+    score = max(0, min(100, round(100 * (1.0 - survival))))
+    only_static_findings = all(f.agent in STATIC_AGENTS for f in open_findings)
+    if static_only or only_static_findings:
+        return min(score, STATIC_ONLY_RISK_CAP)
+    return score
 
 
 def _title_words(text: str) -> set[str]:
@@ -214,7 +242,16 @@ def consolidate_findings(
             conf = max(0, conf - 15)
             if "(line is context, not changed)" not in explanation:
                 explanation = f"{explanation} (line is context, not changed)"
-        valid.append(f.model_copy(update={"confidence": conf, "explanation": explanation}))
+        line_end = f.line_end if (f.line_end and f.line_end >= f.line_start) else f.line_start
+        valid.append(
+            f.model_copy(
+                update={
+                    "confidence": conf,
+                    "explanation": explanation,
+                    "line_end": line_end,
+                }
+            )
+        )
 
     valid.sort(
         key=lambda f: (
@@ -241,8 +278,11 @@ def consolidate_findings(
                 if f.agent not in seen_agents:
                     seen_agents.add(f.agent)
                     boosted = min(100, existing.confidence + 5)
+                    new_end = max(existing.line_end or existing.line_start, f.line_end or f.line_start)
                     kept[idx] = (
-                        existing.model_copy(update={"confidence": boosted}),
+                        existing.model_copy(
+                            update={"confidence": boosted, "line_end": new_end}
+                        ),
                         seen_agents,
                     )
                 merged = True
@@ -272,16 +312,21 @@ def render_markdown(
     open_count = sum(1 for f in findings if f.status == "open")
     parts = [
         f"# {safe_md(title)}",
-        f"**⚠️ {BANNER}.** This review is advisory only.",
+        f"**{BANNER}.** This review is advisory only.",
         f"**Risk score:** {score}/100 ({open_count} open / {len(findings)} total finding(s))",
         safe_md(summary),
     ]
     for f in findings:
         status_tag = f" [{f.status}]" if f.status != "open" else ""
         rule_tag = f" `{safe_md(f.rule_id)}`" if f.rule_id else ""
+        line_label = (
+            f"{f.line_start}-{f.line_end}"
+            if f.line_end and f.line_end > f.line_start
+            else str(f.line_start)
+        )
         parts.append(
             f"<details><summary>{f.severity}: {safe_md(f.title)}{rule_tag}"
-            f" ({safe_md(f.file_path)}:{f.line_start}, {f.confidence}%){status_tag}</summary>\n\n"
+            f" ({safe_md(f.file_path)}:{line_label}, {f.confidence}%){status_tag}</summary>\n\n"
             f"**Agent:** {safe_md(f.agent)}\n\n"
             f"{safe_md(f.explanation)}\n\n"
             f"```text\n{safe_md(f.suggested_fix)}\n```\n</details>"

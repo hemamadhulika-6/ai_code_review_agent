@@ -22,7 +22,7 @@ PROVIDERS = ("openai", "groq", "ollama", "gemini", "anthropic")
 
 
 def _key(env_name: str) -> str:
-    return os.getenv("LLM_API_KEY", "").strip() or os.getenv(env_name, "").strip()
+    return os.getenv(env_name, "").strip() or os.getenv("LLM_API_KEY", "").strip()
 
 
 def list_provider_models(provider: str, timeout: float = 15.0) -> list[str]:

@@ -5,21 +5,39 @@ import os
 from contextlib import asynccontextmanager
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    Query,
+    UploadFile,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
 from .agents import SUPPORTED_PROVIDERS, current_provider, review_diff
-from .core import BANNER, DiffParseError, FindingStatus, Review, ReviewSummary
+from .core import (
+    BANNER,
+    DiffParseError,
+    FindingStatus,
+    Review,
+    ReviewSummary,
+    hash_diff,
+)
 from .db import (
     compute_stats,
     delete_review,
+    find_latest_by_source_url,
     get_review,
     init_db,
     list_reviews,
     save_review,
     update_finding_status,
+    update_finding_status_by_id,
 )
 from .github import GitHubFetchError, GitHubUrlError, fetch_github_diff
 from .static_analysis import analyzer_availability
@@ -28,6 +46,7 @@ from .static_analysis import analyzer_availability
 load_dotenv(override=False)
 
 MAX_UPLOAD_BYTES = 300_000
+UPLOAD_FILE_PARAM = File(...)
 
 
 @asynccontextmanager
@@ -37,9 +56,9 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(
-    title="Multi-Agent Code Review",
+    title="AI-Powered Multi-Agent Automated Code Review Assistant",
     description=f"Advisory-only code review API. {BANNER}.",
-    version="1.0.0",
+    version="2.0.0",
     lifespan=lifespan,
 )
 
@@ -47,7 +66,7 @@ _cors_origins = [
     origin.strip()
     for origin in os.getenv(
         "CORS_ORIGINS",
-        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000,http://localhost:8000,http://127.0.0.1:8000",
+        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:8080,http://127.0.0.1:8080,http://localhost:3000,http://127.0.0.1:3000,http://localhost:8000,http://127.0.0.1:8000",
     ).split(",")
     if origin.strip()
 ]
@@ -71,10 +90,14 @@ def require_api_key(x_api_key: str = Header("")):
 class DiffIn(BaseModel):
     diff: str = Field(min_length=1, max_length=300_000)
     title: str = Field(default="Diff review", max_length=200)
+    repo: str | None = Field(default=None, max_length=200)
+    pr_number: int | None = Field(default=None, ge=1)
+    commit_sha: str | None = Field(default=None, max_length=64)
 
 
 class GitHubReviewIn(BaseModel):
     url: str = Field(min_length=1, max_length=500)
+    force_re_review: bool = False
 
 
 class FindingStatusIn(BaseModel):
@@ -90,8 +113,7 @@ class ReviewListOut(BaseModel):
     banner: str = BANNER
 
 
-@app.get("/health")
-def health():
+def _health_payload() -> dict:
     prov = current_provider()
     return {
         "status": "ok",
@@ -104,6 +126,28 @@ def health():
     }
 
 
+@app.get("/")
+def root():
+    return {
+        "name": "AI-Powered Multi-Agent Automated Code Review Assistant",
+        "version": "2.0.0",
+        "docs": "/docs",
+        "health": "/api/v1/health",
+        "requires_human_approval": True,
+        "banner": BANNER,
+    }
+
+
+@app.get("/health")
+def health():
+    return _health_payload()
+
+
+@app.get("/api/v1/health")
+def api_health():
+    return _health_payload()
+
+
 @app.post(
     "/api/v1/review/diff",
     status_code=201,
@@ -112,14 +156,19 @@ def health():
 )
 async def create_diff_review(req: DiffIn) -> Review:
     try:
-        result = await review_diff(req.diff, title=req.title, source="diff")
+        result = await review_diff(
+            req.diff,
+            title=req.title,
+            repo=req.repo.strip() if req.repo else None,
+            pr_number=req.pr_number,
+            commit_sha=req.commit_sha.strip() if req.commit_sha else None,
+            source="diff",
+            review_scope="manual diff",
+        )
     except DiffParseError as exc:
         raise HTTPException(status_code=400, detail=f"invalid_diff: {exc}") from exc
     save_review(result)
     return result
-
-
-UPLOAD_FILE_PARAM = File(...)
 
 
 @app.post(
@@ -128,7 +177,13 @@ UPLOAD_FILE_PARAM = File(...)
     response_model=Review,
     dependencies=[Depends(require_api_key)],
 )
-async def upload_diff_review(file: UploadFile = UPLOAD_FILE_PARAM) -> Review:
+async def upload_diff_review(
+    file: UploadFile = UPLOAD_FILE_PARAM,
+    title: str | None = Form(default=None),
+    repo: str | None = Form(default=None),
+    pr_number: int | None = Form(default=None),
+    commit_sha: str | None = Form(default=None),
+) -> Review:
     filename = file.filename or "uploaded.diff"
     data = await file.read(MAX_UPLOAD_BYTES + 1)
     if not data:
@@ -140,7 +195,56 @@ async def upload_diff_review(file: UploadFile = UPLOAD_FILE_PARAM) -> Review:
     except UnicodeDecodeError as exc:
         raise HTTPException(status_code=400, detail="file_must_be_utf8") from exc
     try:
-        result = await review_diff(diff_text, title=filename, source="upload")
+        result = await review_diff(
+            diff_text,
+            title=(title or filename).strip() or filename,
+            repo=repo.strip() if repo else None,
+            pr_number=pr_number,
+            commit_sha=commit_sha.strip() if commit_sha else None,
+            source="upload",
+            review_scope="uploaded diff file",
+        )
+    except DiffParseError as exc:
+        raise HTTPException(status_code=400, detail=f"invalid_diff: {exc}") from exc
+    save_review(result)
+    return result
+
+
+async def _handle_github_review(req: GitHubReviewIn) -> Review:
+    try:
+        diff_text, target = await fetch_github_diff(req.url)
+    except GitHubUrlError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except GitHubFetchError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    if len(diff_text) > 300_000:
+        raise HTTPException(status_code=413, detail="diff_too_large")
+
+    digest = hash_diff(diff_text)
+    existing = find_latest_by_source_url(target.canonical_url)
+
+    if existing is not None and existing.diff_hash == digest and not req.force_re_review:
+        return existing.model_copy(
+            update={
+                "review_status": "unchanged",
+                "review_scope": target.review_scope,
+            }
+        )
+
+    result_status = "updated" if existing is not None else "new"
+    try:
+        result = await review_diff(
+            diff_text,
+            title=target.label,
+            repo=f"{target.owner}/{target.repo}",
+            pr_number=target.pr_number,
+            commit_sha=target.commit_sha,
+            source="github",
+            source_url=target.canonical_url,
+            review_scope=target.review_scope,
+            review_status=result_status,  # type: ignore[arg-type]
+        )
     except DiffParseError as exc:
         raise HTTPException(status_code=400, detail=f"invalid_diff: {exc}") from exc
     save_review(result)
@@ -154,27 +258,17 @@ async def upload_diff_review(file: UploadFile = UPLOAD_FILE_PARAM) -> Review:
     dependencies=[Depends(require_api_key)],
 )
 async def create_github_review(req: GitHubReviewIn) -> Review:
-    try:
-        diff_text, target = await fetch_github_diff(req.url)
-    except GitHubUrlError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except GitHubFetchError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    return await _handle_github_review(req)
 
-    if len(diff_text) > 300_000:
-        raise HTTPException(status_code=413, detail="diff_too_large")
 
-    try:
-        result = await review_diff(
-            diff_text,
-            title=target.label,
-            source="github",
-            source_url=target.canonical_url,
-        )
-    except DiffParseError as exc:
-        raise HTTPException(status_code=400, detail=f"invalid_diff: {exc}") from exc
-    save_review(result)
-    return result
+@app.post(
+    "/api/v1/review/github-url",
+    status_code=201,
+    response_model=Review,
+    dependencies=[Depends(require_api_key)],
+)
+async def create_github_url_review(req: GitHubReviewIn) -> Review:
+    return await _handle_github_review(req)
 
 
 @app.get(
@@ -186,6 +280,7 @@ def get_reviews(
     limit: int = Query(default=25, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     source: str | None = Query(default=None),
+    repo: str | None = Query(default=None),
     min_risk: int | None = Query(default=None, ge=0, le=100),
     search: str | None = Query(default=None, max_length=120),
 ) -> ReviewListOut:
@@ -193,6 +288,7 @@ def get_reviews(
         limit=limit,
         offset=offset,
         source=source,
+        repo=repo,
         min_risk=min_risk,
         search=search,
     )
@@ -209,6 +305,18 @@ def get_review_detail(review_id: str) -> Review:
     if review is None:
         raise HTTPException(status_code=404, detail="not_found")
     return review
+
+
+@app.get(
+    "/api/v1/reviews/{review_id}/diff",
+    response_class=PlainTextResponse,
+    dependencies=[Depends(require_api_key)],
+)
+def get_review_diff(review_id: str):
+    review = get_review(review_id)
+    if review is None:
+        raise HTTPException(status_code=404, detail="not_found")
+    return PlainTextResponse(content=review.diff, media_type="text/plain")
 
 
 @app.get(
@@ -249,6 +357,21 @@ def patch_finding_status(
         raise HTTPException(status_code=404, detail="finding_not_found") from exc
     if updated is None:
         raise HTTPException(status_code=404, detail="review_not_found")
+    return updated
+
+
+@app.patch(
+    "/api/v1/findings/{finding_id}/status",
+    response_model=Review,
+    dependencies=[Depends(require_api_key)],
+)
+def patch_finding_status_direct(
+    finding_id: str,
+    req: FindingStatusIn,
+) -> Review:
+    updated = update_finding_status_by_id(finding_id, req.status)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="finding_not_found")
     return updated
 
 
