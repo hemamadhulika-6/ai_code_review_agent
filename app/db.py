@@ -366,53 +366,100 @@ def update_finding_status_by_id(
 
 def compute_stats() -> dict[str, Any]:
     with Session(_engine()) as session:
-        rows = session.scalars(
-            select(ReviewRow)
-            .options(selectinload(ReviewRow.findings))
-            .order_by(desc(ReviewRow.created_at))
+        total_reviews, avg_risk_raw = session.execute(
+            select(
+                func.count(ReviewRow.id),
+                func.coalesce(func.avg(ReviewRow.overall_risk_score), 0.0),
+            )
+        ).one()
+        total_reviews = int(total_reviews or 0)
+        avg_risk = round(float(avg_risk_raw or 0.0), 1) if total_reviews else 0.0
+
+        source_rows = session.execute(
+            select(ReviewRow.source, func.count(ReviewRow.id)).group_by(ReviewRow.source)
         ).all()
+        by_source = {str(src): int(cnt) for src, cnt in source_rows}
 
-        total_reviews = len(rows)
-        avg_risk = (
-            round(sum(r.overall_risk_score for r in rows) / total_reviews, 1)
-            if total_reviews
-            else 0.0
-        )
+        repo_rows = session.scalars(
+            select(ReviewRow.repo)
+            .where(ReviewRow.repo.is_not(None), ReviewRow.repo != "")
+            .distinct()
+            .order_by(ReviewRow.repo)
+        ).all()
+        repositories = [str(r) for r in repo_rows if r]
 
+        status_rows = session.execute(
+            select(FindingRow.status, func.count(FindingRow.id)).group_by(FindingRow.status)
+        ).all()
         by_status: dict[str, int] = {"open": 0, "resolved": 0, "false_positive": 0}
+        for st, cnt in status_rows:
+            by_status[str(st)] = int(cnt)
+
+        sev_rows = session.execute(
+            select(FindingRow.severity, func.count(FindingRow.id)).group_by(
+                FindingRow.severity
+            )
+        ).all()
         by_severity: dict[str, int] = {"Critical": 0, "High": 0, "Medium": 0, "Low": 0}
+        for sev, cnt in sev_rows:
+            by_severity[str(sev)] = int(cnt)
+
+        open_sev_rows = session.execute(
+            select(FindingRow.severity, func.count(FindingRow.id))
+            .where(FindingRow.status == "open")
+            .group_by(FindingRow.severity)
+        ).all()
         open_by_severity: dict[str, int] = {
             "Critical": 0,
             "High": 0,
             "Medium": 0,
             "Low": 0,
         }
-        by_agent: Counter[str] = Counter()
-        by_source: Counter[str] = Counter()
-        by_file: Counter[str] = Counter()
-        repos_set: set[str] = set()
+        for sev, cnt in open_sev_rows:
+            open_by_severity[str(sev)] = int(cnt)
 
-        for r in rows:
-            by_source[r.source] += 1
-            if r.repo:
-                repos_set.add(r.repo)
-            for f in r.findings:
-                by_status[f.status] = by_status.get(f.status, 0) + 1
-                by_severity[f.severity] = by_severity.get(f.severity, 0) + 1
-                if f.status == "open":
-                    open_by_severity[f.severity] = open_by_severity.get(f.severity, 0) + 1
-                by_agent[f.agent] += 1
-                by_file[f.file_path] += 1
+        agent_rows = session.execute(
+            select(FindingRow.agent, func.count(FindingRow.id)).group_by(FindingRow.agent)
+        ).all()
+        by_agent = {str(agent): int(cnt) for agent, cnt in agent_rows}
 
+        top_file_rows = session.execute(
+            select(FindingRow.file_path, func.count(FindingRow.id))
+            .group_by(FindingRow.file_path)
+            .order_by(desc(func.count(FindingRow.id)), FindingRow.file_path)
+            .limit(10)
+        ).all()
+        top_files = [
+            {"file_path": str(path), "count": int(cnt)} for path, cnt in top_file_rows
+        ]
+
+        open_count_subq = (
+            select(FindingRow.review_id, func.count(FindingRow.id).label("open_cnt"))
+            .where(FindingRow.status == "open")
+            .group_by(FindingRow.review_id)
+            .subquery()
+        )
+        trend_rows = session.execute(
+            select(
+                ReviewRow.id,
+                ReviewRow.title,
+                ReviewRow.created_at,
+                ReviewRow.overall_risk_score,
+                func.coalesce(open_count_subq.c.open_cnt, 0),
+            )
+            .outerjoin(open_count_subq, open_count_subq.c.review_id == ReviewRow.id)
+            .order_by(desc(ReviewRow.created_at))
+            .limit(20)
+        ).all()
         trend = [
             {
-                "review_id": r.id,
-                "title": r.title,
-                "created_at": r.created_at,
-                "overall_risk_score": r.overall_risk_score,
-                "open_findings": sum(1 for f in r.findings if f.status == "open"),
+                "review_id": str(rid),
+                "title": str(title),
+                "created_at": str(created_at),
+                "overall_risk_score": int(score),
+                "open_findings": int(open_cnt),
             }
-            for r in reversed(rows[:20])
+            for rid, title, created_at, score, open_cnt in reversed(trend_rows)
         ]
 
     return {
@@ -424,12 +471,10 @@ def compute_stats() -> dict[str, Any]:
         "findings_by_status": by_status,
         "findings_by_severity": by_severity,
         "open_findings_by_severity": open_by_severity,
-        "findings_by_agent": dict(by_agent),
-        "reviews_by_source": dict(by_source),
-        "repositories": sorted(repos_set),
-        "top_files": [
-            {"file_path": path, "count": count} for path, count in by_file.most_common(10)
-        ],
+        "findings_by_agent": by_agent,
+        "reviews_by_source": by_source,
+        "repositories": repositories,
+        "top_files": top_files,
         "risk_trend": trend,
         "requires_human_approval": True,
         "banner": BANNER,

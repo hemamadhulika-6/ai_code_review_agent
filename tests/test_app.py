@@ -497,19 +497,21 @@ def test_db_no_n_plus_one_queries(tmp_path, monkeypatch):
     monkeypatch.setenv("DB_PATH", str(tmp_path / "nplus1.db"))
     db.init_db()
     eng = db._engine()
-    counts = {"n": 0}
+    stmts: list[str] = []
 
     @event.listens_for(eng, "before_cursor_execute")
-    def _count(_conn, _cursor, _stmt, _params, _ctx, _exec):
-        counts["n"] += 1
+    def _count(_conn, _cursor, stmt, _params, _ctx, _exec):
+        stmts.append(stmt)
 
     def _add(i: int) -> None:
         db.save_review(
             Review(
                 review_id=f"r-{i}",
                 title=f"Review {i}",
+                repo="org/repo",
                 overall_risk_score=10,
                 summary="s",
+                diff="diff --git a/a.py b/a.py\n+x=1\n",
                 findings=[
                     Finding(
                         id=f"f-{i}",
@@ -522,30 +524,87 @@ def test_db_no_n_plus_one_queries(tmp_path, monkeypatch):
                         suggested_fix="fix",
                     )
                 ],
-                markdown_report="m",
+                markdown_report="# Report",
             )
         )
 
     _add(1)
-    counts["n"] = 0
+    stmts.clear()
     db.list_reviews(limit=50)
-    lr1 = counts["n"]
-    counts["n"] = 0
-    db.compute_stats()
-    cs1 = counts["n"]
+    lr1 = len(stmts)
+    stmts.clear()
+    s1 = db.compute_stats()
+    cs1 = len(stmts)
+    assert s1["total_reviews"] == 1
+    assert s1["open_findings"] == 1
+    assert s1["repositories"] == ["org/repo"]
+    # compute_stats must not load full diff or markdown_report columns.
+    for sql in stmts:
+        lower = sql.lower()
+        assert ".diff" not in lower
+        assert "markdown_report" not in lower
 
     for i in range(2, 21):
         _add(i)
 
-    counts["n"] = 0
+    stmts.clear()
     db.list_reviews(limit=50)
-    lr20 = counts["n"]
-    counts["n"] = 0
-    db.compute_stats()
-    cs20 = counts["n"]
+    lr20 = len(stmts)
+    stmts.clear()
+    s20 = db.compute_stats()
+    cs20 = len(stmts)
 
     assert lr20 == lr1
     assert cs20 == cs1
     assert lr20 <= 3
-    assert cs20 <= 2
+    assert s20["total_reviews"] == 20
+    assert s20["open_findings"] == 20
+
+
+@pytest.mark.anyio
+async def test_ask_agent_honors_retry_after_and_stops_on_daily_quota(monkeypatch):
+    sleeps: list[float] = []
+    calls = {"n": 0}
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(agents.asyncio, "sleep", fake_sleep)
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("LLM_MODEL", "gemini-3.5-flash")
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-key")
+
+    def handler_retry(_request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(429, headers={"Retry-After": "3"}, json={"error": {"message": "rate limit"}})
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": '{"findings":[]}'}]}}]},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler_retry)) as c:
+        rep = await agents.ask_agent("security", "a.py:1 | +x = 1", client=c)
+    assert rep.findings == []
+    assert calls["n"] == 2
+    assert sleeps == [3.0]
+
+    # Daily quota must fail fast with zero retries.
+    sleeps.clear()
+    calls["n"] = 0
+
+    def handler_daily(_request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(
+            429,
+            json={"error": {"message": "Quota exceeded for requests per day"}},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler_daily)) as c:
+        with pytest.raises(agents.LLMError) as exc_info:
+            await agents.ask_agent("security", "a.py:1 | +x = 1", client=c)
+    assert exc_info.value.is_daily_quota is True
+    assert str(exc_info.value) == "daily_quota_exceeded"
+    assert calls["n"] == 1
+    assert sleeps == []
 
