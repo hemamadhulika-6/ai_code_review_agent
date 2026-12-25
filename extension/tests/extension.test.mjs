@@ -1,20 +1,34 @@
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
 import test from 'node:test'
-import { BANNER, buildReviewUrl, normalizeBackendUrl, parseGitHubPrUrl } from '../urlUtils.js'
+import {
+  BANNER,
+  buildReviewUrl,
+  normalizeBackendUrl,
+  parseGitHubPrUrl,
+  parseGitHubReviewUrl,
+} from '../urlUtils.js'
 
-test('accepts valid https://github.com PR URLs', () => {
+test('accepts valid https://github.com PR, commit, and compare URLs', () => {
   assert.equal(
     parseGitHubPrUrl('https://github.com/octocat/hello-world/pull/42'),
     'https://github.com/octocat/hello-world/pull/42',
   )
   assert.equal(
-    parseGitHubPrUrl('https://github.com/octocat/hello-world/pull/42/files?diff=split'),
+    parseGitHubReviewUrl('https://github.com/octocat/hello-world/pull/42/files?diff=split'),
     'https://github.com/octocat/hello-world/pull/42',
+  )
+  assert.equal(
+    parseGitHubReviewUrl('https://github.com/octocat/hello-world/commit/abcdef1234567'),
+    'https://github.com/octocat/hello-world/commit/abcdef1234567',
+  )
+  assert.equal(
+    parseGitHubReviewUrl('https://github.com/octocat/hello-world/compare/main...feature/x'),
+    'https://github.com/octocat/hello-world/compare/main...feature/x',
   )
 })
 
-test('rejects invalid or unsafe PR URLs', () => {
+test('rejects invalid or unsafe URLs', () => {
   const bad = [
     '',
     'http://github.com/octocat/hello-world/pull/1',
@@ -24,9 +38,10 @@ test('rejects invalid or unsafe PR URLs', () => {
     'https://github.com:8443/octocat/hello-world/pull/1',
     'https://github.com/octocat/hello-world/issues/1',
     'https://github.com/../repo/pull/1',
+    'https://github.com/octocat/hello-world/compare/main..evil',
   ]
   for (const url of bad) {
-    assert.equal(parseGitHubPrUrl(url), null, `expected reject for ${url}`)
+    assert.equal(parseGitHubReviewUrl(url), null, `expected reject for ${url}`)
   }
 })
 
@@ -35,18 +50,22 @@ test('normalizes backend URL and builds safe review URL', () => {
   assert.equal(normalizeBackendUrl('javascript:alert(1)'), null)
   assert.equal(normalizeBackendUrl('http://u:p@localhost:8000'), null)
   assert.equal(
-    buildReviewUrl('http://127.0.0.1:8000', 'abc-123', 'http://127.0.0.1:5173'),
-    'http://127.0.0.1:5173/reviews/abc-123',
+    buildReviewUrl('http://127.0.0.1:8000', 'abc-123', 'http://127.0.0.1:8080'),
+    'http://127.0.0.1:8080/reviews/abc-123',
   )
 })
 
-test('manifest v2 includes MV3 icons, service worker, content script, and options page', () => {
+test('manifest v2.1 matches PR, commit, and compare pages with icons and options', () => {
   const manifest = JSON.parse(readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'))
   assert.equal(manifest.manifest_version, 3)
   assert.ok(manifest.description.includes(BANNER))
   assert.equal(manifest.background.service_worker, 'background.js')
   assert.equal(manifest.options_ui.page, 'options.html')
-  assert.deepEqual(manifest.content_scripts[0].matches, ['https://github.com/*/*/pull/*'])
+  assert.deepEqual(manifest.content_scripts[0].matches, [
+    'https://github.com/*/*/pull/*',
+    'https://github.com/*/*/commit/*',
+    'https://github.com/*/*/compare/*',
+  ])
 
   for (const size of [16, 48, 128]) {
     const iconPath = new URL(`../icons/icon${size}.png`, import.meta.url)
@@ -63,7 +82,7 @@ test('all extension JS/HTML enforce advisory-only governance and plain-text rend
 
   for (const htmlFile of ['popup.html', 'options.html']) {
     const src = readFileSync(new URL(`../${htmlFile}`, import.meta.url), 'utf8')
-    assert.ok(src.includes(BANNER), `${htmlFile} must include governance banner`)
+    assert.ok(src.includes(BANNER), `${htmlFile} must include exact governance banner`)
     assert.equal(/approve\s+pr|merge\s+pr/i.test(src), false, `${htmlFile} must not offer approve/merge`)
   }
 })

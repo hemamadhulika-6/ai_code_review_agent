@@ -1,10 +1,8 @@
 #!/usr/bin/env sh
 # Advisory-only Git pre-commit hook.
-# Human Review Required — Auto-Merge Disabled.
-# Never approves or merges; warns on high-risk findings (or exits non-zero if
-# MACR_BLOCK_ON_SCORE is explicitly set).
-
-set -e
+# HUMAN REVIEW REQUIRED — AUTO-MERGE DISABLED.
+# Supports offline mode (default) and API mode (MACR_API_URL).
+# Fails open unless MACR_STRICT=1 or MACR_BLOCK_ON_SCORE is set.
 
 if git diff --cached --quiet; then
   exit 0
@@ -17,9 +15,25 @@ elif [ -x ".venv/bin/python" ]; then
   PYTHON_BIN=".venv/bin/python"
 fi
 
-echo "[Multi-Agent Code Review] Human Review Required — Auto-Merge Disabled."
-if [ -n "$MACR_BLOCK_ON_SCORE" ]; then
-  "$PYTHON_BIN" scripts/ci_review.py --staged --source hook --title "Pre-commit staged diff" --fail-on-score "$MACR_BLOCK_ON_SCORE"
-else
-  "$PYTHON_BIN" scripts/ci_review.py --staged --source hook --title "Pre-commit staged diff" || true
+echo "[Multi-Agent Code Review] HUMAN REVIEW REQUIRED — AUTO-MERGE DISABLED."
+
+ARGS="--staged --source hook --title Pre-commit-staged-diff"
+if [ -n "$MACR_API_URL" ]; then
+  ARGS="$ARGS --api-url $MACR_API_URL"
 fi
+if [ -n "$MACR_MIN_SEVERITY" ]; then
+  ARGS="$ARGS --min-severity $MACR_MIN_SEVERITY"
+fi
+if [ -n "$MACR_BLOCK_ON_SCORE" ]; then
+  ARGS="$ARGS --fail-on-score $MACR_BLOCK_ON_SCORE"
+fi
+if [ "$MACR_STRICT" = "1" ]; then
+  ARGS="$ARGS --strict"
+fi
+
+"$PYTHON_BIN" scripts/ci_review.py $ARGS
+RC=$?
+if [ "$MACR_STRICT" = "1" ] || [ -n "$MACR_BLOCK_ON_SCORE" ]; then
+  exit $RC
+fi
+exit 0

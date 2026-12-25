@@ -7,7 +7,7 @@
     <link rel="stylesheet" href="options.css" />
   </head>
   <body>
-    <header class="banner">Human Review Required — Auto-Merge Disabled</header>
+    <header class="banner">HUMAN REVIEW REQUIRED — AUTO-MERGE DISABLED</header>
 
     <main class="page">
       <h1>Multi-Agent Code Review — Options</h1>
@@ -39,6 +39,11 @@
           <input id="api-key" type="password" placeholder="Required if backend sets REVIEW_API_KEY" />
           <small>Leave blank for local fake mode without auth.</small>
         </div>
+
+        <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:#cbd5e1;cursor:pointer;">
+          <input id="auto-review" type="checkbox" />
+          <span>Automatically run advisory review when opening GitHub PR/commit/compare pages (off by default)</span>
+        </label>
 
         <div class="actions">
           <button type="submit" id="save-btn">Save Settings</button>

@@ -1,8 +1,9 @@
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
+import { BrowserRouter, Route, Routes } from 'react-router-dom'
 import { Layout } from './components/Layout'
 import { Dashboard } from './pages/Dashboard'
 import { DiffTester } from './pages/DiffTester'
 import { GitHubPage } from './pages/GitHubPage'
+import { NotFound } from './pages/NotFound'
 import { ReviewPage } from './pages/ReviewPage'
 
 export default function App() {
@@ -14,7 +15,7 @@ export default function App() {
           <Route path="/reviews/:reviewId" element={<ReviewPage />} />
           <Route path="/test" element={<DiffTester />} />
           <Route path="/github" element={<GitHubPage />} />
-          <Route path="*" element={<Navigate to="/" replace />} />
+          <Route path="*" element={<NotFound />} />
         </Route>
       </Routes>
     </BrowserRouter>

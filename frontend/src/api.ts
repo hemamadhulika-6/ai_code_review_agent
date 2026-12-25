@@ -64,12 +64,26 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   return resp.json() as Promise<T>
 }
 
+export interface DiffMetadata {
+  title?: string
+  repo?: string
+  pr_number?: number
+  commit_sha?: string
+}
+
 export const api = {
-  health: () => request<HealthResponse>('/health'),
+  health: () => request<HealthResponse>('/api/v1/health'),
   stats: () => request<StatsResponse>('/api/v1/stats'),
-  listReviews: (params?: { source?: string; search?: string; limit?: number; offset?: number }) => {
+  listReviews: (params?: {
+    source?: string
+    repo?: string
+    search?: string
+    limit?: number
+    offset?: number
+  }) => {
     const qs = new URLSearchParams()
     if (params?.source) qs.set('source', params.source)
+    if (params?.repo) qs.set('repo', params.repo)
     if (params?.search) qs.set('search', params.search)
     if (params?.limit) qs.set('limit', String(params.limit))
     if (params?.offset) qs.set('offset', String(params.offset))
@@ -81,30 +95,40 @@ export const api = {
     request<{ deleted: boolean }>(`/api/v1/reviews/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
-  submitDiff: (diff: string, title: string) =>
+  submitDiff: (diff: string, meta: DiffMetadata = {}, signal?: AbortSignal) =>
     request<Review>('/api/v1/review/diff', {
       method: 'POST',
-      body: JSON.stringify({ diff, title }),
+      signal,
+      body: JSON.stringify({
+        diff,
+        title: meta.title || 'Manual diff review',
+        ...(meta.repo ? { repo: meta.repo } : {}),
+        ...(meta.pr_number ? { pr_number: meta.pr_number } : {}),
+        ...(meta.commit_sha ? { commit_sha: meta.commit_sha } : {}),
+      }),
     }),
-  uploadDiff: (file: File) => {
+  uploadDiff: (file: File, meta: DiffMetadata = {}, signal?: AbortSignal) => {
     const form = new FormData()
     form.append('file', file)
+    if (meta.title) form.append('title', meta.title)
+    if (meta.repo) form.append('repo', meta.repo)
+    if (meta.pr_number) form.append('pr_number', String(meta.pr_number))
+    if (meta.commit_sha) form.append('commit_sha', meta.commit_sha)
     return request<Review>('/api/v1/review/upload', {
       method: 'POST',
+      signal,
       body: form,
     })
   },
-  submitGitHubUrl: (url: string) =>
-    request<Review>('/api/v1/review/github', {
+  submitGitHubUrl: (url: string, forceReReview = false, signal?: AbortSignal) =>
+    request<Review>('/api/v1/review/github-url', {
       method: 'POST',
-      body: JSON.stringify({ url }),
+      signal,
+      body: JSON.stringify({ url, force_re_review: forceReReview }),
     }),
-  updateFindingStatus: (reviewId: string, findingId: string, status: FindingStatus) =>
-    request<Review>(
-      `/api/v1/reviews/${encodeURIComponent(reviewId)}/findings/${encodeURIComponent(findingId)}`,
-      {
-        method: 'PATCH',
-        body: JSON.stringify({ status }),
-      },
-    ),
+  updateFindingStatus: (_reviewId: string, findingId: string, status: FindingStatus) =>
+    request<Review>(`/api/v1/findings/${encodeURIComponent(findingId)}/status`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status }),
+    }),
 }

@@ -1,9 +1,11 @@
-import { normalizeBackendUrl, parseGitHubPrUrl } from './urlUtils.js'
+import { normalizeBackendUrl, parseGitHubReviewUrl } from './urlUtils.js'
 
 const STORAGE_KEYS = {
   backendUrl: 'macr_backend_url',
   frontendUrl: 'macr_frontend_url',
   apiKey: 'macr_api_key',
+  autoReview: 'macr_auto_review',
+  lastReview: 'macr_last_review',
 }
 
 async function getConfig() {
@@ -13,7 +15,9 @@ async function getConfig() {
     ? normalizeBackendUrl(saved[STORAGE_KEYS.frontendUrl])
     : ''
   const apiKey = typeof saved[STORAGE_KEYS.apiKey] === 'string' ? saved[STORAGE_KEYS.apiKey].trim() : ''
-  return { backendOrigin, frontendOrigin, apiKey }
+  const autoReview = Boolean(saved[STORAGE_KEYS.autoReview]) // Off by default
+  const lastReview = saved[STORAGE_KEYS.lastReview] || null
+  return { backendOrigin, frontendOrigin, apiKey, autoReview, lastReview }
 }
 
 function badgeColor(score) {
@@ -28,6 +32,25 @@ async function setRiskBadge(tabId, score) {
   const numeric = Math.max(0, Math.min(100, Math.round(Number(score) || 0)))
   await chrome.action.setBadgeText({ tabId, text: String(numeric) })
   await chrome.action.setBadgeBackgroundColor({ tabId, color: badgeColor(numeric) })
+}
+
+async function saveLastReview(review) {
+  if (!review) return
+  const openCount = Array.isArray(review.findings)
+    ? review.findings.filter((f) => f.status === 'open').length
+    : 0
+  await chrome.storage.local.set({
+    [STORAGE_KEYS.lastReview]: {
+      review_id: review.review_id,
+      title: review.title || 'Review',
+      overall_risk_score: review.overall_risk_score,
+      open_findings: openCount,
+      total_findings: Array.isArray(review.findings) ? review.findings.length : 0,
+      provider: review.provider || 'fake',
+      review_status: review.review_status || 'new',
+      created_at: review.created_at || '',
+    },
+  })
 }
 
 async function backendFetch(path, init = {}) {
@@ -65,44 +88,56 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     try {
       if (message?.type === 'GET_CONFIG') {
         const cfg = await getConfig()
-        sendResponse({ ok: true, backendOrigin: cfg.backendOrigin, frontendOrigin: cfg.frontendOrigin, hasKey: Boolean(cfg.apiKey) })
+        sendResponse({
+          ok: true,
+          backendOrigin: cfg.backendOrigin,
+          frontendOrigin: cfg.frontendOrigin,
+          hasKey: Boolean(cfg.apiKey),
+          autoReview: cfg.autoReview,
+          lastReview: cfg.lastReview,
+        })
         return
       }
 
       if (message?.type === 'HEALTH_CHECK') {
-        const { data, backendOrigin } = await backendFetch('/health')
+        const { data, backendOrigin } = await backendFetch('/api/v1/health')
         sendResponse({ ok: true, data, backendOrigin })
         return
       }
 
-      if (message?.type === 'REVIEW_PR') {
-        const prUrl = parseGitHubPrUrl(message.url || sender?.tab?.url || '')
-        if (!prUrl) {
-          throw new Error('Active page is not a valid https://github.com pull request URL.')
+      if (message?.type === 'REVIEW_PR' || message?.type === 'REVIEW_URL') {
+        const targetUrl = parseGitHubReviewUrl(message.url || sender?.tab?.url || '')
+        if (!targetUrl) {
+          throw new Error('Active page is not a valid https://github.com PR, commit, or compare URL.')
         }
-        const { data, backendOrigin } = await backendFetch('/api/v1/review/github', {
+        const { data, backendOrigin } = await backendFetch('/api/v1/review/github-url', {
           method: 'POST',
-          body: JSON.stringify({ url: prUrl }),
+          body: JSON.stringify({
+            url: targetUrl,
+            force_re_review: Boolean(message.forceReReview),
+          }),
         })
         await setRiskBadge(tabId, data.overall_risk_score)
+        await saveLastReview(data)
         const cfg = await getConfig()
         sendResponse({ ok: true, review: data, backendOrigin, frontendOrigin: cfg.frontendOrigin })
         return
       }
 
       if (message?.type === 'UPDATE_FINDING') {
-        const { reviewId, findingId, status } = message
-        if (!reviewId || !findingId || !['open', 'resolved', 'false_positive'].includes(status)) {
+        const { findingId, status } = message
+        if (!findingId || !['open', 'resolved', 'false_positive'].includes(status)) {
           throw new Error('Invalid finding status update request.')
         }
         const { data, backendOrigin } = await backendFetch(
-          `/api/v1/reviews/${encodeURIComponent(reviewId)}/findings/${encodeURIComponent(findingId)}`,
+          `/api/v1/findings/${encodeURIComponent(findingId)}/status`,
           {
             method: 'PATCH',
             body: JSON.stringify({ status }),
           },
         )
         await setRiskBadge(tabId, data.overall_risk_score)
+        await saveLastReview(data)
         const cfg = await getConfig()
         sendResponse({ ok: true, review: data, backendOrigin, frontendOrigin: cfg.frontendOrigin })
         return
@@ -121,6 +156,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           `/api/v1/reviews/${encodeURIComponent(message.reviewId)}`,
         )
         await setRiskBadge(tabId, data.overall_risk_score)
+        await saveLastReview(data)
         const cfg = await getConfig()
         sendResponse({ ok: true, review: data, backendOrigin, frontendOrigin: cfg.frontendOrigin })
         return
