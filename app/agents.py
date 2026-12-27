@@ -39,6 +39,7 @@ OPENAI_COMPAT_BASES: dict[str, str] = {
     "groq": "https://api.groq.com/openai/v1",
     "ollama": "http://localhost:11434/v1",
 }
+OLLAMA_CLOUD_BASE = "https://ollama.com/v1"
 
 GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 ANTHROPIC_BASE = "https://api.anthropic.com/v1"
@@ -271,18 +272,59 @@ def _provider_api_key(prov: str) -> str:
     )
 
 
-def _provider_model(prov: str) -> str:
-    model = os.getenv("LLM_MODEL", "").strip()
-    if model:
-        return model
+def _provider_model(prov: str, *, is_primary: bool = True) -> str:
+    specific_env = {
+        "openai": "OPENAI_MODEL",
+        "groq": "GROQ_MODEL",
+        "ollama": "OLLAMA_MODEL",
+        "gemini": "GEMINI_MODEL",
+        "anthropic": "ANTHROPIC_MODEL",
+    }.get(prov, "")
+    if specific_env and os.getenv(specific_env, "").strip():
+        return os.getenv(specific_env, "").strip()
+    if is_primary:
+        model = os.getenv("LLM_MODEL", "").strip()
+        if model:
+            return model
     defaults = {
         "openai": "gpt-4o-mini",
-        "groq": "llama-3.3-70b-versatile",
-        "ollama": "llama3.2",
+        "groq": "openai/gpt-oss-120b",
+        "ollama": "gpt-oss:20b" if _provider_api_key("ollama") else "llama3.2",
         "gemini": "gemini-3.5-flash",
         "anthropic": "claude-3-5-sonnet-latest",
     }
     return defaults.get(prov, "")
+
+
+def provider_chain() -> list[str]:
+    primary = current_provider()
+    if primary == "fake":
+        return ["fake"]
+    chain = [primary]
+    raw_fb = os.getenv("LLM_FALLBACK_PROVIDERS", "").strip()
+    if raw_fb:
+        for item in raw_fb.split(","):
+            name = item.strip().lower()
+            if (
+                name
+                and name != "fake"
+                and name in SUPPORTED_PROVIDERS
+                and name not in chain
+                and (name == "ollama" or _provider_api_key(name))
+            ):
+                chain.append(name)
+    return chain
+
+
+def configured_providers() -> dict[str, bool]:
+    return {
+        "fake": True,
+        "openai": bool(_provider_api_key("openai")),
+        "groq": bool(_provider_api_key("groq")),
+        "gemini": bool(_provider_api_key("gemini")),
+        "anthropic": bool(_provider_api_key("anthropic")),
+        "ollama": bool(_provider_api_key("ollama")),
+    }
 
 
 async def _call_openai_compat(
@@ -293,7 +335,13 @@ async def _call_openai_compat(
     system: str,
     user: str,
 ) -> Report:
-    base = (os.getenv("LLM_BASE_URL", "").strip() or OPENAI_COMPAT_BASES[prov]).rstrip("/")
+    base_override = os.getenv("LLM_BASE_URL", "").strip()
+    if base_override:
+        base = base_override.rstrip("/")
+    elif prov == "ollama" and api_key:
+        base = OLLAMA_CLOUD_BASE
+    else:
+        base = OPENAI_COMPAT_BASES[prov].rstrip("/")
     url = f"{base}/chat/completions"
     headers = {"Content-Type": "application/json"}
     if api_key:
@@ -374,83 +422,119 @@ async def _call_anthropic(
     return _extract_report_json(text)
 
 
-async def ask_agent(
+async def _ask_single_provider(
+    prov: str,
     agent: str,
     rendered: str,
-    client: httpx.AsyncClient | None = None,
+    *,
+    is_primary: bool,
+    client: httpx.AsyncClient,
 ) -> Report:
-    prov = current_provider()
-    if prov == "fake":
-        return _run_fake_agent(agent, rendered)
     if prov not in SUPPORTED_PROVIDERS:
         raise LLMError(f"unsupported_provider_{prov}")
 
-    model = _provider_model(prov)
+    model = _provider_model(prov, is_primary=is_primary)
     if not model:
         raise LLMError("missing_model")
     api_key = _provider_api_key(prov)
     system = _system_prompt(agent)
     user = _user_prompt(rendered)
 
-    owns_client = client is None
-    if owns_client:
-        client = httpx.AsyncClient(timeout=90.0)
     last_error = "unknown"
     last_status: int | None = None
     last_daily = False
+    for attempt in range(3):
+        delay = float(2 ** attempt)
+        try:
+            if prov in OPENAI_COMPAT_BASES:
+                return await _call_openai_compat(
+                    client, prov, model, api_key, system, user
+                )
+            if prov == "gemini":
+                return await _call_gemini(client, model, api_key, system, user)
+            if prov == "anthropic":
+                return await _call_anthropic(client, model, api_key, system, user)
+        except LLMError as exc:
+            last_error = str(exc)
+            last_status = exc.status_code
+            last_daily = exc.is_daily_quota
+            logger.warning(
+                "LLM error provider=%s agent=%s error=%s status=%s attempt=%d",
+                prov,
+                agent,
+                last_error,
+                last_status,
+                attempt + 1,
+            )
+            if exc.is_daily_quota or last_error in (
+                "missing_api_key",
+                "missing_model",
+                "http_400",
+                "http_401",
+                "http_402",
+                "http_403",
+                "http_404",
+            ):
+                break
+            if exc.retry_after is not None:
+                delay = max(delay, exc.retry_after)
+        except (httpx.HTTPError, KeyError, IndexError, ValueError, TypeError) as exc:
+            last_error = type(exc).__name__
+            last_status = None
+            logger.warning(
+                "LLM exception provider=%s agent=%s error=%s status=%s attempt=%d",
+                prov,
+                agent,
+                last_error,
+                last_status,
+                attempt + 1,
+            )
+        if attempt < 2:
+            await asyncio.sleep(delay)
+
+    raise LLMError(last_error, status_code=last_status, is_daily_quota=last_daily)
+
+
+async def ask_agent(
+    agent: str,
+    rendered: str,
+    client: httpx.AsyncClient | None = None,
+) -> Report:
+    chain = provider_chain()
+    if chain == ["fake"]:
+        return _run_fake_agent(agent, rendered)
+
+    owns_client = client is None
+    if owns_client:
+        client = httpx.AsyncClient(timeout=90.0)
+    last_exc: LLMError | None = None
     try:
-        for attempt in range(3):
-            delay = float(2 ** attempt)
+        for idx, prov in enumerate(chain):
             try:
-                if prov in OPENAI_COMPAT_BASES:
-                    return await _call_openai_compat(
-                        client, prov, model, api_key, system, user
-                    )
-                if prov == "gemini":
-                    return await _call_gemini(client, model, api_key, system, user)
-                if prov == "anthropic":
-                    return await _call_anthropic(client, model, api_key, system, user)
+                return await _ask_single_provider(
+                    prov,
+                    agent,
+                    rendered,
+                    is_primary=(idx == 0),
+                    client=client,
+                )
             except LLMError as exc:
-                last_error = str(exc)
-                last_status = exc.status_code
-                last_daily = exc.is_daily_quota
-                logger.warning(
-                    "LLM error provider=%s agent=%s error=%s status=%s attempt=%d",
-                    prov,
-                    agent,
-                    last_error,
-                    last_status,
-                    attempt + 1,
-                )
-                if exc.is_daily_quota or last_error in (
-                    "missing_api_key",
-                    "missing_model",
-                    "http_400",
-                    "http_401",
-                    "http_403",
-                    "http_404",
-                ):
-                    break
-                if exc.retry_after is not None:
-                    delay = max(delay, exc.retry_after)
-            except (httpx.HTTPError, KeyError, IndexError, ValueError, TypeError) as exc:
-                last_error = type(exc).__name__
-                last_status = None
-                logger.warning(
-                    "LLM exception provider=%s agent=%s error=%s status=%s attempt=%d",
-                    prov,
-                    agent,
-                    last_error,
-                    last_status,
-                    attempt + 1,
-                )
-            if attempt < 2:
-                await asyncio.sleep(delay)
+                last_exc = exc
+                if idx < len(chain) - 1:
+                    logger.warning(
+                        "LLM failover agent=%s from=%s to=%s reason=%s status=%s",
+                        agent,
+                        prov,
+                        chain[idx + 1],
+                        str(exc),
+                        exc.status_code,
+                    )
+                    continue
     finally:
         if owns_client:
             await client.aclose()
 
-    raise LLMError(last_error, status_code=last_status, is_daily_quota=last_daily)
+    raise last_exc or LLMError("unknown")
 
 
 async def review_diff(
