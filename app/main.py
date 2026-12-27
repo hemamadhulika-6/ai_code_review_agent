@@ -19,7 +19,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
-from .agents import SUPPORTED_PROVIDERS, current_provider, review_diff
+from .agents import (
+    SUPPORTED_PROVIDERS,
+    configured_providers,
+    current_provider,
+    provider_chain,
+    review_diff,
+)
 from .core import (
     BANNER,
     DiffParseError,
@@ -118,9 +124,15 @@ def _health_payload() -> dict:
     return {
         "status": "ok",
         "llm_provider": prov,
+        "provider_chain": provider_chain(),
+        "configured_providers": configured_providers(),
         "supported_providers": list(SUPPORTED_PROVIDERS),
-        "llm_model_configured": bool(os.getenv("LLM_MODEL", "").strip()),
+        "llm_model_configured": bool(
+            os.getenv("LLM_MODEL", "").strip()
+            or os.getenv(f"{prov.upper()}_MODEL", "").strip()
+        ),
         "static_analyzers": analyzer_availability(),
+        "github_token_configured": bool(os.getenv("GITHUB_TOKEN", "").strip()),
         "requires_human_approval": True,
         "banner": BANNER,
     }

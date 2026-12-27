@@ -311,6 +311,26 @@ async def test_github_fetch_refuses_redirects():
             )
 
 
+@pytest.mark.anyio
+async def test_github_fetch_reports_rate_limit_hint(monkeypatch):
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            403,
+            headers={"X-RateLimit-Remaining": "0"},
+            json={"message": "API rate limit exceeded"},
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), follow_redirects=False
+    ) as http_client:
+        with pytest.raises(GitHubFetchError, match="GITHUB_TOKEN"):
+            await fetch_github_diff(
+                "https://github.com/octocat/hello-world/pull/1", client=http_client
+            )
+
+
 def test_github_url_new_unchanged_updated_and_force(client, monkeypatch):
     state = {"diff": SAMPLE_DIFF}
 
@@ -375,6 +395,8 @@ async def test_gemini_provider_uses_header_not_query(monkeypatch):
     monkeypatch.setenv("LLM_PROVIDER", "gemini")
     monkeypatch.setenv("LLM_MODEL", "gemini-3.5-flash")
     monkeypatch.setenv("LLM_API_KEY", "dummy-gemini-key")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("LLM_FALLBACK_PROVIDERS", raising=False)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
         report = await agents.ask_agent("security", "db.py:4 | +cur.execute(f'x')", client=c)
@@ -414,6 +436,8 @@ async def test_anthropic_provider_request_and_parse(monkeypatch):
     monkeypatch.setenv("LLM_PROVIDER", "anthropic")
     monkeypatch.setenv("LLM_MODEL", "claude-3-5-sonnet-latest")
     monkeypatch.setenv("LLM_API_KEY", "dummy-anthropic-key")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("LLM_FALLBACK_PROVIDERS", raising=False)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
         report = await agents.ask_agent("security", "db.py:5 | +pickle.loads(b)", client=c)
@@ -607,4 +631,62 @@ async def test_ask_agent_honors_retry_after_and_stops_on_daily_quota(monkeypatch
     assert str(exc_info.value) == "daily_quota_exceeded"
     assert calls["n"] == 1
     assert sleeps == []
+
+
+@pytest.mark.anyio
+async def test_ask_agent_fails_over_from_groq_to_gemini_and_fast_fails_402(monkeypatch):
+    seen_hosts: list[str] = []
+
+    monkeypatch.setenv("LLM_PROVIDER", "groq")
+    monkeypatch.setenv("LLM_FALLBACK_PROVIDERS", "gemini")
+    monkeypatch.setenv("GROQ_API_KEY", "dummy-groq")
+    monkeypatch.setenv("GROQ_MODEL", "openai/gpt-oss-120b")
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-gemini")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.5-flash")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_hosts.append(request.url.host)
+        if request.url.host == "api.groq.com":
+            return httpx.Response(
+                429, json={"error": {"message": "daily quota exceeded"}}
+            )
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": '{"findings":[{"file_path":"a.py","line_start":1,"severity":"High","confidence":80,"title":"Issue","explanation":"e","suggested_fix":"f"}]}'
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+        rep = await agents.ask_agent("security", "a.py:1 | +x = 1", client=c)
+
+    assert seen_hosts == ["api.groq.com", "generativelanguage.googleapis.com"]
+    assert len(rep.findings) == 1
+
+    # 402 Payment Required must fail fast with 1 call (no retries) and route Ollama Cloud properly.
+    ollama_urls: list[str] = []
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+    monkeypatch.setenv("LLM_FALLBACK_PROVIDERS", "")
+    monkeypatch.setenv("OLLAMA_API_KEY", "dummy-ollama-cloud")
+    monkeypatch.delenv("LLM_BASE_URL", raising=False)
+
+    def handler_402(request: httpx.Request) -> httpx.Response:
+        ollama_urls.append(str(request.url))
+        return httpx.Response(402, json={"error": {"message": "Add usage credits"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler_402)) as c:
+        with pytest.raises(agents.LLMError) as exc_info:
+            await agents.ask_agent("security", "a.py:1 | +x = 1", client=c)
+    assert ollama_urls == ["https://ollama.com/v1/chat/completions"]
+    assert str(exc_info.value) == "http_402"
 

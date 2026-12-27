@@ -50,8 +50,11 @@ def list_provider_models(provider: str, timeout: float = 15.0) -> list[str]:
             return sorted(m["id"] for m in resp.json().get("data", []) if "id" in m)
 
         if provider == "ollama":
-            base = (os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")).rstrip("/")
-            resp = client.get(f"{base}/api/tags")
+            key = os.getenv("OLLAMA_API_KEY", "").strip()
+            default_base = "https://ollama.com" if key else "http://localhost:11434"
+            base = (os.getenv("OLLAMA_BASE_URL", default_base)).rstrip("/")
+            headers = {"Authorization": f"Bearer {key}"} if key else {}
+            resp = client.get(f"{base}/api/tags", headers=headers)
             resp.raise_for_status()
             return sorted(m["name"] for m in resp.json().get("models", []) if "name" in m)
 
