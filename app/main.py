@@ -132,6 +132,7 @@ def _health_payload() -> dict:
             or os.getenv(f"{prov.upper()}_MODEL", "").strip()
         ),
         "static_analyzers": analyzer_availability(),
+        "github_token_configured": bool(os.getenv("GITHUB_TOKEN", "").strip()),
         "requires_human_approval": True,
         "banner": BANNER,
     }

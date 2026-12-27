@@ -311,6 +311,26 @@ async def test_github_fetch_refuses_redirects():
             )
 
 
+@pytest.mark.anyio
+async def test_github_fetch_reports_rate_limit_hint(monkeypatch):
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            403,
+            headers={"X-RateLimit-Remaining": "0"},
+            json={"message": "API rate limit exceeded"},
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), follow_redirects=False
+    ) as http_client:
+        with pytest.raises(GitHubFetchError, match="GITHUB_TOKEN"):
+            await fetch_github_diff(
+                "https://github.com/octocat/hello-world/pull/1", client=http_client
+            )
+
+
 def test_github_url_new_unchanged_updated_and_force(client, monkeypatch):
     state = {"diff": SAMPLE_DIFF}
 

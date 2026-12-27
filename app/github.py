@@ -171,7 +171,7 @@ def _base_headers(accept: str) -> dict[str, str]:
     return headers
 
 
-def _check_status(status_code: int) -> None:
+def _check_status(status_code: int, headers: httpx.Headers | None = None) -> None:
     if 300 <= status_code < 400:
         raise GitHubFetchError(
             "Redirects from GitHub API are refused for security",
@@ -183,8 +183,23 @@ def _check_status(status_code: int) -> None:
             status_code=404,
         )
     if status_code in (403, 429):
+        hdrs = headers or httpx.Headers()
+        remaining = hdrs.get("x-ratelimit-remaining", "").strip()
+        retry_after = hdrs.get("retry-after", "").strip()
+        has_token = bool(os.getenv("GITHUB_TOKEN", "").strip())
+        if status_code == 429 or remaining == "0":
+            hint = (
+                "Rate limit reached even with GITHUB_TOKEN; wait briefly and retry."
+                if has_token
+                else "Shared cloud IP hit GitHub's anonymous 60 req/hr limit. Set a free GITHUB_TOKEN env var on your backend (5,000 req/hr)."
+            )
+            extra = f" Retry-After: {retry_after}s." if retry_after else ""
+            raise GitHubFetchError(
+                f"GitHub API rate limit exceeded. {hint}{extra}",
+                status_code=status_code,
+            )
         raise GitHubFetchError(
-            "GitHub API rate limit or access denied",
+            "GitHub API access denied (repository may be private or token lacks read access).",
             status_code=status_code,
         )
     if status_code >= 400:
@@ -217,7 +232,7 @@ async def fetch_github_diff(
                 headers=_base_headers("application/vnd.github+json"),
                 follow_redirects=False,
             )
-            _check_status(meta_resp.status_code)
+            _check_status(meta_resp.status_code, meta_resp.headers)
             meta_data = meta_resp.json()
             sha = str(meta_data.get("sha") or "")
             if sha and re.fullmatch(r"[0-9a-fA-F]{7,40}", sha):
@@ -244,7 +259,7 @@ async def fetch_github_diff(
             headers=_base_headers("application/vnd.github.v3.diff"),
             follow_redirects=False,
         ) as response:
-            _check_status(response.status_code)
+            _check_status(response.status_code, response.headers)
             chunks: list[bytes] = []
             total = 0
             async for chunk in response.aiter_bytes():
